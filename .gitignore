@@ -1,0 +1,41 @@
+# ---- Android / Gradle build output ----
+build/
+app/build/
+.gradle/
+.kotlin/
+captures/
+.externalNativeBuild/
+.cxx/
+local.properties
+
+# ---- Compiled artefacts ----
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.hprof
+
+# ---- IDE files ----
+.idea/
+*.iml
+
+# ---- Signing material (never commit) ----
+keystore/
+*.jks
+*.keystore
+*.idsig
+
+# ---- IDE conflict backups ----
+_backup_ide_conflict_*/
+
+# ---- OSM source extracts (rebuild with tools/build_map.py) ----
+*.osm.pbf
+
+# ---- Python ----
+__pycache__/
+*.pyc
+
+# ---- OS ----
+.DS_Store
+Thumbs.db

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Soft teal glow behind the pin -->
+    <path
+        android:fillColor="#2235E0C4"
+        android:pathData="M18,44 a36,36 0 1 0 72,0 a36,36 0 1 0 -72,0 Z" />
+
+    <!-- Location pin -->
+    <path
+        android:fillColor="#F2FFFC"
+        android:pathData="M54,82 C47.5,72.5 32,60 32,44 A22,22 0 1 1 76,44 C76,60 60.5,72.5 54,82 Z" />
+
+    <!-- Dark hole inside the pin -->
+    <path
+        android:fillColor="#0B1B28"
+        android:pathData="M44.5,44 a9.5,9.5 0 1 0 19,0 a9.5,9.5 0 1 0 -19,0 Z" />
+
+    <!-- Play mark (welcome video) -->
+    <path
+        android:fillColor="#35E0C4"
+        android:pathData="M51,38.8 L51,49.2 L59.8,44 Z" />
+</vector>
