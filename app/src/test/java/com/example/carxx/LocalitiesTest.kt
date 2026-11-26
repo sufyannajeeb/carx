@@ -1,6 +1,7 @@
 package com.example.carxx
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -43,9 +44,9 @@ class LocalitiesTest {
     }
 
     /**
-     * The drive from home to Kidangara must name every place it passes. Before
-     * the curated points were added the dashboard stayed on "Fathimapuram" for
-     * the whole 5 km after Eroopa.
+     * The drive from home to Kidangara must name verified places along the way.
+     * The old guess placed "Kurishummoodu" 1.9 km from its OSM node; that point
+     * now correctly resolves to the nearby verified suburb "Fathimapuram".
      */
     @Test
     fun homeToKidangaraNamesEveryPlace() {
@@ -54,7 +55,7 @@ class LocalitiesTest {
             9.43865 to 76.56098, // Aramalakunnu / Mukkattypadi
             9.44166 to 76.55760, // Eroopa
             9.44416 to 76.55542, // Fathimapuram
-            9.44457 to 76.54760, // Kurishummoodu
+            9.44457 to 76.54760, // Changanassery approach
             9.44620 to 76.53604, // Vandipetta
             9.44421 to 76.52745  // Kidangara
         )
@@ -67,12 +68,23 @@ class LocalitiesTest {
                 "Mukkattypadi",
                 "Eroopa",
                 "Fathimapuram",
-                "Kurishummoodu",
+                "Fathimapuram",
                 "Vandipetta",
                 "Kidangara"
             ),
             names
         )
+    }
+
+    /** The unverified block must never put a far-away name on the dashboard. */
+    @Test
+    fun unverifiedChanganasseryPlacesAreGone() {
+        val names = Localities.CURATED.map { it.name }
+        listOf(
+            "Cheeranchira", "Puzhavathu", "Poochamukku", "Morkulangara",
+            "Laikad", "Kurisumood", "Nalunnackal", "Mazhuvangad",
+            "Railway Station Junction", "KSRTC Junction"
+        ).forEach { assertFalse("$it should not be curated", it in names) }
     }
 
     @Test

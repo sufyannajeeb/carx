@@ -1,7 +1,6 @@
 package com.example.carxx
 
 import android.animation.ObjectAnimator
-import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
 import android.app.*
 import android.content.*
@@ -29,11 +28,11 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
-import android.view.animation.LinearInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.*
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import kotlin.math.min
@@ -75,31 +74,52 @@ const val DEFAULT_WELCOME_INTERVAL_MIN = 480
  */
 private const val POWER_ON_WINDOW_MS = 15 * 60_000L
 
-// ---------- Event log (rolling 24-hour window) ----------
-const val RETENTION_MS = 24 * 60 * 60 * 1000L
+// ---------- Local calendar day (12:00 AM to 12:00 AM) ----------
+/** Start of the local calendar day (00:00:00.000) containing [ms]. */
+fun startOfLocalDay(ms: Long): Long = Calendar.getInstance().apply {
+    timeInMillis = ms
+    set(Calendar.HOUR_OF_DAY, 0)
+    set(Calendar.MINUTE, 0)
+    set(Calendar.SECOND, 0)
+    set(Calendar.MILLISECOND, 0)
+}.timeInMillis
+
+/** Start of the following local day. Uses Calendar so DST changes stay correct. */
+fun nextLocalDay(ms: Long): Long = Calendar.getInstance().apply {
+    timeInMillis = startOfLocalDay(ms)
+    add(Calendar.DAY_OF_YEAR, 1)
+}.timeInMillis
+
+/** True when [nowMs] is on a different local day than [dayStartMs]. */
+fun isDifferentLocalDay(dayStartMs: Long, nowMs: Long): Boolean =
+    startOfLocalDay(dayStartMs) != startOfLocalDay(nowMs)
+
+// ---------- Event log (current local day, replaced at midnight) ----------
+/** Cutoff for log/trip data: everything from today's 12:00 AM onwards. */
+fun dayCutoff(nowMs: Long = System.currentTimeMillis()): Long = startOfLocalDay(nowMs)
 
 fun logEvent(c: Context, text: String) {
     // Also mirrored to logcat so the behaviour can be checked from adb without a UI.
     Log.i("carx", text)
     val sp = Prefs.sp(c)
     val now = System.currentTimeMillis()
-    // Entries are stored as "<epochMillis>|<text>" so old ones can be replaced after 24 h.
-    val lines = pruneLogEntries(sp.getString("log", "") ?: "", now - RETENTION_MS)
+    // Entries are stored as "<epochMillis>|<text>" so yesterday's lines can be
+    // replaced as soon as the clock crosses 12:00 AM local time.
+    val lines = pruneLogEntries(sp.getString("log", "") ?: "", dayCutoff(now))
     val out = (lines + "$now|$text").takeLast(60).joinToString("\n")
     sp.edit().putString("log", out).apply()
 }
 
-/** Keeps only log lines newer than [cutoffMs]; drops legacy lines that have no timestamp. */
+/** Keeps only log lines at or after [cutoffMs]; drops legacy lines with no timestamp. */
 fun pruneLogEntries(raw: String, cutoffMs: Long): List<String> =
     raw.split("\n")
         .filter { it.isNotBlank() }
         .filter { line -> (line.substringBefore('|').toLongOrNull() ?: 0L) >= cutoffMs }
 
-/** Readable log text with anything older than 24 hours already dropped. */
+/** Readable log text with anything before today's 12:00 AM already dropped. */
 fun readLog(c: Context): String {
-    val cutoff = System.currentTimeMillis() - RETENTION_MS
     val fmt = SimpleDateFormat("dd MMM HH:mm:ss", Locale.US)
-    return pruneLogEntries(Prefs.sp(c).getString("log", "") ?: "", cutoff)
+    return pruneLogEntries(Prefs.sp(c).getString("log", "") ?: "", dayCutoff())
         .map { line ->
             val at = line.substringBefore('|').toLongOrNull() ?: 0L
             fmt.format(Date(at)) + "  " + line.substringAfter('|')
@@ -109,10 +129,12 @@ fun readLog(c: Context): String {
 
 // ---------- Welcome video ----------
 /** Private copy of the chosen video, so playback survives reboots and unplugged USB drives. */
-fun internalVideoFile(c: Context): File? =
-    c.filesDir.listFiles()
-        ?.filter { it.isFile && it.name.startsWith("welcome_video") }
+fun internalVideoFile(c: Context, landmarkId: String? = null): File? {
+    val prefix = videoFilePrefix(landmarkId)
+    return c.filesDir.listFiles()
+        ?.filter { it.isFile && it.name.startsWith(prefix) }
         ?.maxByOrNull { it.lastModified() }
+}
 
 /**
  * Opens the full-screen welcome video right away.
@@ -121,27 +143,51 @@ fun internalVideoFile(c: Context): File? =
  * was opened with, so a retry alarm can tell whether the video already reached the
  * screen instead of launching a second copy.
  */
-fun startWelcomeActivity(c: Context, source: String, token: Long): Boolean {
-    if (Prefs.sp(c).getString("video_uri", null) == null) {
+fun startWelcomeActivity(
+    c: Context,
+    source: String,
+    token: Long,
+    landmarkId: String? = null
+): Boolean {
+    if (Prefs.sp(c).getString(videoPrefKey(landmarkId), null) == null) {
         logEvent(c, "VIDEO $source -> skipped (no video)")
         return false
     }
     return try {
-        c.startActivity(
-            Intent(c, WelcomeActivity::class.java)
-                .putExtra("welcome_token", token)
-                .addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP
-                )
-        )
+        val intent = Intent(c, WelcomeActivity::class.java)
+            .putExtra("welcome_token", token)
+            .addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+            )
+        if (landmarkId != null) intent.putExtra("video_landmark", landmarkId)
+        c.startActivity(intent)
         logEvent(c, "VIDEO open ($source)")
         true
     } catch (e: Exception) {
         logEvent(c, "VIDEO start blocked: ${e.javaClass.simpleName}")
         false
     }
+}
+
+/**
+ * Plays the clip assigned to an airport/tourist spot after its welcome banner.
+ * The global "Every time" timer is deliberately not touched: place clips are
+ * triggered by arrival, not by app opens.
+ */
+fun playLandmarkVideo(c: Context, landmark: Landmark): Boolean {
+    if (!Prefs.sp(c).getBoolean("place_video_enabled", true)) return false
+    if (Prefs.sp(c).getString(videoPrefKey(landmark.id), null) == null) {
+        logEvent(c, "PLACE VIDEO ${landmark.name} -> no clip assigned")
+        return false
+    }
+    return startWelcomeActivity(
+        c,
+        "ARRIVAL ${landmark.name}",
+        System.currentTimeMillis(),
+        landmark.id
+    )
 }
 
 /**
@@ -521,19 +567,38 @@ class PlaceBanner(context: Context) {
             SplashStyle.DISTRICT
         )
 
+    /** State-border greeting: its own violet palette, separate from the amber district splash. */
+    fun showState(state: String): Boolean =
+        showSplash(
+            "YOU HAVE ENTERED",
+            state.uppercase(),
+            "NEW STATE • DRIVE SAFE",
+            SplashStyle.STATE
+        )
+
+    /** Home arrival is a full-screen green splash, like the city/district welcome. */
     fun showHome(): Boolean =
-        show("YOU HAVE REACHED", "HOME", "SAFELY • KEEP THE VEHICLE IN IDLE\nBEFORE TURNING OFF", homeStyle = true)
+        showSplash(
+            "YOU HAVE REACHED",
+            "HOME",
+            "SAFELY • KEEP THE VEHICLE IN IDLE\nBEFORE TURNING OFF",
+            SplashStyle.HOME
+        )
 
-    private fun show(title: String, name: String, sub: String, homeStyle: Boolean): Boolean {
-        if (!Settings.canDrawOverlays(ctx)) {
-            logEvent(ctx, "BANNER blocked: overlay permission missing")
-            return false
-        }
-        handler.post { build(title, name, sub, homeStyle) }
-        return true
+    /** Each arrival type gets its own palette: district amber, state violet, etc. */
+    private enum class SplashStyle { CITY, TOWN, DISTRICT, STATE, HOME, AIRPORT, SPOT }
+
+    fun showLandmark(landmark: Landmark): Boolean = showSplash(
+        "WELCOME TO",
+        landmark.name,
+        landmark.subtitle,
+        if (landmark.kind == LandmarkKind.AIRPORT) SplashStyle.AIRPORT else SplashStyle.SPOT
+    )
+
+    /** Cuts a banner short, e.g. before showing the clip assigned to that place. */
+    fun dismiss() {
+        handler.post { remove() }
     }
-
-    private enum class SplashStyle { CITY, TOWN, DISTRICT }
 
     /** Full-screen "WELCOME TO <city>" splash, drawn over whatever app is in front. */
     private fun showSplash(
@@ -559,164 +624,19 @@ class PlaceBanner(context: Context) {
         DriveState.citySplashVisible = false
     }
 
-    private fun build(title: String, name: String, sub: String, homeStyle: Boolean) {
-        remove()
-
-        val screenDp = (ctx.resources.displayMetrics.widthPixels / ctx.resources.displayMetrics.density).toInt()
-        val card = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            minimumWidth = dp(min(460, screenDp - 40))
-            setPadding(dp(40), dp(26), dp(40), dp(26))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                if (homeStyle) {
-                    intArrayOf(0xEE072A20.toInt(), 0xEE0E5A3B.toInt(), 0xEE12A35F.toInt())
-                } else {
-                    intArrayOf(0xEE0B1F3A.toInt(), 0xEE0E5A6B.toInt(), 0xEE12A38F.toInt())
-                }
-            ).apply {
-                cornerRadius = dp(32).toFloat()
-                setStroke(dp(2), 0x66FFFFFF)
-            }
-            alpha = 0f
-            translationY = -dp(220).toFloat()
-        }
-
-        card.addView(TextView(ctx).apply {
-            text = title
-            setTextColor(0xFFA8F0E4.toInt())
-            textSize = 15f
-            letterSpacing = 0.5f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        })
-
-        val nameSize = when {
-            name.length > 14 -> 30f
-            name.length > 10 -> 36f
-            else -> 46f
-        }
-
-        val row = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, dp(6), 0, dp(6))
-        }
-        val letters = name.uppercase().map { ch ->
-            TextView(ctx).apply {
-                text = ch.toString()
-                textSize = nameSize
-                setTextColor(Color.WHITE)
-                typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
-                letterSpacing = 0.08f
-                setShadowLayer(18f, 0f, 0f, if (homeStyle) 0xFF4ADE80.toInt() else 0xFF35E0C4.toInt())
-                alpha = 0f
-                translationY = -dp(30).toFloat()
-            }.also { row.addView(it) }
-        }
-        card.addView(row)
-
-        val line = View(ctx).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                if (homeStyle) {
-                    intArrayOf(0x004ADE80, 0xFF4ADE80.toInt(), 0x004ADE80)
-                } else {
-                    intArrayOf(0x0035E0C4, 0xFF35E0C4.toInt(), 0x0035E0C4)
-                }
-            )
-            scaleX = 0f
-        }
-        card.addView(line, LinearLayout.LayoutParams(MATCH_PARENT, dp(3)))
-
-        val subView = TextView(ctx).apply {
-            text = sub
-            setTextColor(0xFFD6FFF7.toInt())
-            textSize = 13f
-            letterSpacing = 0.25f
-            gravity = Gravity.CENTER
-            setPadding(0, dp(10), 0, 0)
-            alpha = 0f
-        }
-        card.addView(subView)
-
-        @Suppress("DEPRECATION")
-        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            WindowManager.LayoutParams.TYPE_SYSTEM_ALERT
-        }
-        val lp = WindowManager.LayoutParams(
-            WRAP_CONTENT, WRAP_CONTENT,
-            overlayType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(36)
-        }
-        try {
-            wm.addView(card, lp)
-        } catch (e: Exception) {
-            logEvent(ctx, "BANNER error: ${e.javaClass.simpleName}")
-            return
-        }
-        current = card
-
-        ObjectAnimator.ofFloat(card, View.TRANSLATION_Y, -dp(220).toFloat(), 0f).apply {
-            duration = 700
-            interpolator = OvershootInterpolator(1.0f)
-            start()
-        }
-        ObjectAnimator.ofFloat(card, View.ALPHA, 0f, 1f).setDuration(500).start()
-
-        letters.forEachIndexed { i, tv ->
-            tv.animate().alpha(1f).translationY(0f)
-                .setStartDelay(500L + i * 65L).setDuration(360)
-                .setInterpolator(DecelerateInterpolator()).start()
-        }
-
-        val lineStart = 500L + letters.size * 65L
-        line.animate().scaleX(1f).setStartDelay(lineStart).setDuration(600)
-            .withEndAction {
-                line.pivotX = 0f
-                line.animate().scaleX(0f).setStartDelay(0).setDuration(4200)
-                    .setInterpolator(LinearInterpolator()).start()
-            }.start()
-
-        subView.animate().alpha(1f).setStartDelay(lineStart + 200).setDuration(500).start()
-
-        pulse = ObjectAnimator.ofPropertyValuesHolder(
-            card,
-            PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.03f),
-            PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.03f)
-        ).apply {
-            duration = 1400
-            startDelay = 900
-            repeatCount = ValueAnimator.INFINITE
-            repeatMode = ValueAnimator.REVERSE
-            start()
-        }
-
-        val total = lineStart + 600 + 4200 + 300
-        dismissTask = Runnable {
-            pulse?.cancel()
-            card.animate().translationY(-dp(220).toFloat()).alpha(0f).setDuration(500)
-                .withEndAction { if (current === card) remove() }.start()
-        }
-        handler.postDelayed(dismissTask!!, total)
-    }
-
     /**
-     * Full-screen welcome card: a dark gradient fills the whole display, the city
-     * name animates in letter by letter, then the splash fades away by itself.
+     * Full-screen splash: a dark gradient fills the whole display, the place name
+     * animates in letter by letter, then the splash fades away by itself. The home
+     * arrival uses the same full-screen treatment with a green palette.
      */
     private fun buildSplash(title: String, name: String, sub: String, style: SplashStyle) {
         remove()
 
+        val home = style == SplashStyle.HOME
         val district = style == SplashStyle.DISTRICT
+        val stateChange = style == SplashStyle.STATE
+        val airport = style == SplashStyle.AIRPORT
+        val spot = style == SplashStyle.SPOT
         val density = ctx.resources.displayMetrics.density
         val screenDp = (ctx.resources.displayMetrics.widthPixels / density).toInt()
         val available = (screenDp - 96).coerceAtLeast(240)
@@ -730,16 +650,33 @@ class PlaceBanner(context: Context) {
         val fitted = (available / (name.length * 0.72f)).coerceAtLeast(24f)
         val nameSize = min(desired, fitted)
 
-        val accent = if (district) 0xFFFFC66D.toInt() else 0xFF35E0C4.toInt()
-        val accentSoft = if (district) 0xFFFFE3AE.toInt() else 0xFFA8F0E4.toInt()
+        val accent = when {
+            home -> 0xFF4ADE80.toInt()
+            district -> 0xFFFFC66D.toInt()
+            stateChange -> 0xFFC084FC.toInt()
+            airport -> 0xFF38BDF8.toInt()
+            spot -> 0xFF34D399.toInt()
+            else -> 0xFF35E0C4.toInt()
+        }
+        val accentSoft = when {
+            home -> 0xFFBBF7D0.toInt()
+            district -> 0xFFFFE3AE.toInt()
+            stateChange -> 0xFFE9D5FF.toInt()
+            airport -> 0xFFBAE6FD.toInt()
+            spot -> 0xFFA7F3D0.toInt()
+            else -> 0xFFA8F0E4.toInt()
+        }
 
         val root = FrameLayout(ctx).apply {
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
-                if (district) {
-                    intArrayOf(0xF60D0B06.toInt(), 0xF61C1408.toInt(), 0xF63A2408.toInt())
-                } else {
-                    intArrayOf(0xF6071018.toInt(), 0xF60A2530.toInt(), 0xF6073A31.toInt())
+                when {
+                    home -> intArrayOf(0xF6061710.toInt(), 0xF60A2E1C.toInt(), 0xF606492B.toInt())
+                    district -> intArrayOf(0xF60D0B06.toInt(), 0xF61C1408.toInt(), 0xF63A2408.toInt())
+                    stateChange -> intArrayOf(0xF60B0716.toInt(), 0xF6180B33.toInt(), 0xF6330A5C.toInt())
+                    airport -> intArrayOf(0xF6061220.toInt(), 0xF60A2140.toInt(), 0xF6063A62.toInt())
+                    spot -> intArrayOf(0xF6061712.toInt(), 0xF60A2E22.toInt(), 0xF6064936.toInt())
+                    else -> intArrayOf(0xF6071018.toInt(), 0xF60A2530.toInt(), 0xF6073A31.toInt())
                 }
             )
             alpha = 0f
@@ -750,10 +687,13 @@ class PlaceBanner(context: Context) {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 gradientType = GradientDrawable.RADIAL_GRADIENT
-                colors = if (district) {
-                    intArrayOf(0x40FFC66D, 0x00FFC66D)
-                } else {
-                    intArrayOf(0x4035E0C4, 0x0035E0C4)
+                colors = when {
+                    home -> intArrayOf(0x404ADE80, 0x004ADE80)
+                    district -> intArrayOf(0x40FFC66D, 0x00FFC66D)
+                    stateChange -> intArrayOf(0x40C084FC, 0x00C084FC)
+                    airport -> intArrayOf(0x4038BDF8, 0x0038BDF8)
+                    spot -> intArrayOf(0x4034D399, 0x0034D399)
+                    else -> intArrayOf(0x4035E0C4, 0x0035E0C4)
                 }
                 gradientRadius = dp(340).toFloat()
             }
@@ -769,7 +709,14 @@ class PlaceBanner(context: Context) {
 
         content.addView(TextView(ctx).apply {
             text = "CARX"
-            setTextColor(if (district) 0x80FFC66D.toInt() else 0x8035E0C4.toInt())
+            setTextColor(when {
+                home -> 0x804ADE80.toInt()
+                district -> 0x80FFC66D.toInt()
+                stateChange -> 0x80C084FC.toInt()
+                airport -> 0x8038BDF8.toInt()
+                spot -> 0x8034D399.toInt()
+                else -> 0x8035E0C4.toInt()
+            })
             textSize = 11f
             letterSpacing = 0.45f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -817,7 +764,13 @@ class PlaceBanner(context: Context) {
 
         val subView = TextView(ctx).apply {
             text = sub
-            setTextColor(0xFFD6FFF7.toInt())
+            setTextColor(when {
+                home -> 0xFFDFFFE9.toInt()
+                stateChange -> 0xFFF3E8FF.toInt()
+                airport -> 0xFFE0F2FE.toInt()
+                spot -> 0xFFD1FAE5.toInt()
+                else -> 0xFFD6FFF7.toInt()
+            })
             textSize = 14f
             letterSpacing = 0.22f
             gravity = Gravity.CENTER
@@ -889,7 +842,7 @@ class PlaceBanner(context: Context) {
         }
 
         // Hold long enough to read the name, then fade the whole screen away.
-        val dismissAt = lineStart + 650 + 3_600
+        val dismissAt = lineStart + 650 + (if (home) 9_600L else 8_600L)
         dismissTask = Runnable {
             pulse?.cancel()
             pulse = null
@@ -979,10 +932,15 @@ class TripService : Service() {
     private var firstFix = true
     private var lastCityName: String? = null
     private var lastDistrictName: String? = null
+    private var lastStateName: String? = null
     private var lastTownName: String? = null
     private var townArmed = true
     private var lastPlaceName: String? = null
     private var homeArmed = true
+
+    /** Airports and tourist spots re-arm only after the vehicle leaves them. */
+    private val landmarkArmed = LANDMARKS.map { it.id }.toMutableSet()
+    private val ui = Handler(Looper.getMainLooper())
 
     private var lastFixElapsed = 0L
     private var lastLat = 0.0
@@ -1025,6 +983,7 @@ class TripService : Service() {
         mini = MiniDashboard(this)
         lm = getSystemService(LocationManager::class.java)
         Localities.load(this)
+        Districts.load(this)
 
         val sp = Prefs.sp(this)
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -1033,19 +992,20 @@ class TripService : Service() {
         sp.registerOnSharedPreferenceChangeListener(listener)
         prefListener = listener
         applyMiniDashboard()
-        tripStartedAt = sp.getLong("trip_started_at", 0L)
-        val tripExpired = tripStartedAt > 0L &&
-                System.currentTimeMillis() - tripStartedAt > RETENTION_MS
+        val storedDay = sp.getLong("trip_started_at", 0L)
+        val today = startOfLocalDay(System.currentTimeMillis())
+        // Old data is kept only when it belongs to this calendar day. Anything
+        // saved before 12:00 AM today is replaced, not kept for a rolling 24 h.
+        val tripExpired = storedDay > 0L && isDifferentLocalDay(storedDay, System.currentTimeMillis())
         if (tripExpired) {
-            logEvent(this, "TRIP reset (24h window ended)")
+            logEvent(this, "TRIP reset (new day)")
             tripKm = 0.0
             tripSeconds = 0.0
         } else {
             tripKm = sp.getLong("trip_m", 0L) / 1000.0
             tripSeconds = sp.getLong("trip_sec", 0L).toDouble()
         }
-        // Start a fresh 24-hour window if this install has never had one.
-        if (tripStartedAt == 0L) tripStartedAt = System.currentTimeMillis()
+        tripStartedAt = today
         sp.edit()
             .putLong("trip_m", (tripKm * 1000).toLong())
             .putLong("trip_sec", tripSeconds.toLong())
@@ -1146,11 +1106,10 @@ class TripService : Service() {
             firstFix = true
         }
         if (intent?.getBooleanExtra("reset_trip", false) == true) {
-            tripKm = 0.0
-            tripSeconds = 0.0
-            tripStartedAt = System.currentTimeMillis()
             DriveState.resetTrip()
-            DriveState.tripStartedAt = tripStartedAt
+            tripKm = DriveState.tripKm
+            tripSeconds = DriveState.tripSeconds.toDouble()
+            tripStartedAt = DriveState.tripStartedAt
             persistTrip()
         }
         // The user may have just granted the overlay permission in Settings.
@@ -1165,12 +1124,14 @@ class TripService : Service() {
         val sp = Prefs.sp(this)
         val nowElapsed = SystemClock.elapsedRealtime()
 
-        // Replace trip data once the 24-hour window has elapsed, even if the service never stopped.
-        if (tripStartedAt > 0L && System.currentTimeMillis() - tripStartedAt > RETENTION_MS) {
-            logEvent(this, "TRIP reset (24h window ended)")
+        // Replace trip data at 12:00 AM local time, even if the service never stopped.
+        val nowWall = System.currentTimeMillis()
+        val today = startOfLocalDay(nowWall)
+        if (tripStartedAt > 0L && isDifferentLocalDay(tripStartedAt, nowWall)) {
+            logEvent(this, "TRIP reset (new day)")
             tripKm = 0.0
             tripSeconds = 0.0
-            tripStartedAt = System.currentTimeMillis()
+            tripStartedAt = today
             persistTrip()
         }
 
@@ -1185,7 +1146,7 @@ class TripService : Service() {
         }
         val movingNow = rawSpeed > 1.2f || distance > 8.0
         if (lastFixElapsed > 0 && dt in 0.1..60.0 && movingNow) {
-            if (tripStartedAt == 0L) tripStartedAt = System.currentTimeMillis()
+            if (tripStartedAt == 0L) tripStartedAt = today
             tripKm += distance / 1000.0
             tripSeconds += dt
         }
@@ -1208,44 +1169,103 @@ class TripService : Service() {
 
         if (nowElapsed - lastPersist > 30_000) persistTrip()
 
-        // ---- city, district and town detection ----
+        // ---- city, district, state and town detection ----
         val city = nearestCity(loc.latitude, loc.longitude)
+        // Districts come from real boundary polygons, not from whatever city
+        // point happens to be closest. Outside the bundled boundary coverage
+        // the nearest city is still used as a fallback.
+        val area = Districts.at(loc.latitude, loc.longitude)
+        val effectiveDistrict = area?.district ?: city?.district
+        val effectiveState = area?.state ?: city?.state
         DriveState.currentCity = city
+        DriveState.currentDistrict = effectiveDistrict
+        DriveState.currentState = effectiveState
         if (city != null && city.name != lastCityName) {
             lastCityName = city.name
             saveVisitedCity(this, city)
-            logEvent(this, "CITY ${city.name} (${city.district})")
+            logEvent(this, "CITY ${city.name} (${city.district}, ${city.state})")
         }
+
+        val insideTown = townAt(loc.latitude, loc.longitude)
+        var greeted = false
+
+        // ---- airport / tourist-spot arrivals ----
+        // These win over the generic city/town/district greetings: reaching the
+        // airport or Munnar is more specific than entering its district.
+        var lastLandmark = sp.getString("last_landmark", null)
+        LANDMARKS.forEach { lm ->
+            val d = distanceMeters(loc.latitude, loc.longitude, lm.lat, lm.lng)
+            if (d > lm.exitRadiusM()) {
+                landmarkArmed.add(lm.id)
+                if (lastLandmark == lm.id) {
+                    sp.edit().remove("last_landmark").apply()
+                    lastLandmark = null
+                }
+            }
+        }
+        val enteredLandmark = LANDMARKS
+            .filter { it.id in landmarkArmed && it.id != lastLandmark }
+            .map { it to distanceMeters(loc.latitude, loc.longitude, it.lat, it.lng) }
+            .filter { (lm, d) -> d <= lm.radiusM }
+            .minByOrNull { it.second }
+            ?.first
+        if (enteredLandmark != null && !DriveState.welcomeVisible) {
+            landmarkArmed.remove(enteredLandmark.id)
+            sp.edit()
+                .putString("last_landmark", enteredLandmark.id)
+                .putLong("last_landmark_at", System.currentTimeMillis())
+                .apply()
+            logEvent(this, "LANDMARK ${enteredLandmark.name}")
+            banner.showLandmark(enteredLandmark)
+
+            // Mark the town/district as already greeted so the same name is not
+            // shown again a few seconds later by the generic town check.
+            if (insideTown != null &&
+                distanceMeters(loc.latitude, loc.longitude, insideTown.lat, insideTown.lng) <=
+                TOWN_RADIUS_M
+            ) {
+                lastTownName = insideTown.name
+                townArmed = false
+            }
+            lastDistrictName = effectiveDistrict
+            lastStateName = effectiveState
+            greeted = true
+
+            if (Prefs.sp(this).getBoolean("place_video_enabled", true) &&
+                Prefs.sp(this).getString(videoPrefKey(enteredLandmark.id), null) != null
+            ) {
+                // Show the place name briefly, then let its own clip take over.
+                banner.dismiss()
+                ui.postDelayed({
+                    if (!DriveState.welcomeVisible) {
+                        playLandmarkVideo(this@TripService, enteredLandmark)
+                    }
+                }, 1_200L)
+            }
+        }
+
+        // An airport/spot welcome already covers the delayed boot greeting.
+        if (greeted) bootGreeting = false
 
         // Two independent greetings:
         //   1. crossing into a new district  -> amber "YOU HAVE ENTERED <DISTRICT> DISTRICT"
         //   2. reaching the town centre (1 km) -> teal "WELCOME TO <TOWN>"
         // Because they keep separate state, the town greeting is not suppressed by the
         // district greeting that fired earlier on the same drive.
-        val insideTown = townAt(loc.latitude, loc.longitude)
-        var greeted = false
-
-        if (bootGreeting && city != null) {
+        if (!greeted && bootGreeting && city != null) {
             // The system boot broadcast can arrive after the first fix (for example when the
             // app was opened manually right after boot). Still greet the driver once.
             bootGreeting = false
-            lastDistrictName = city.district
+            lastDistrictName = effectiveDistrict
+            lastStateName = effectiveState
             logEvent(this, "BOOT GREETING ${city.name} (late)")
             if (!DriveState.welcomeVisible) banner.showCity(city, boot = true)
             greeted = true
         }
 
-        if (!greeted && insideTown != null && townArmed) {
-            townArmed = false
-            lastTownName = insideTown.name
-            lastDistrictName = insideTown.district
-            logEvent(this, "TOWN ${insideTown.name} (${insideTown.district})")
-            if (!DriveState.welcomeVisible) banner.showTown(insideTown)
-            greeted = true
-        }
-
         // Re-arm only after moving well clear of the town, so GPS jitter at the
-        // 1 km boundary cannot replay the same splash.
+        // 1 km boundary cannot replay the same splash. This runs before the entry
+        // check so moving straight from one town into another still greets once.
         if (lastTownName != null && insideTown?.name != lastTownName) {
             val previous = CITIES.firstOrNull { it.name == lastTownName }
             if (previous == null ||
@@ -1257,10 +1277,33 @@ class TripService : Service() {
             }
         }
 
-        if (!greeted && city != null && city.district != lastDistrictName) {
-            lastDistrictName = city.district
-            logEvent(this, "DISTRICT ${city.district}")
-            if (!DriveState.welcomeVisible) banner.showDistrict(city.district)
+        // A town just across a district border must not greet while the vehicle
+        // is still in the neighbouring district.
+        if (!greeted && insideTown != null && townArmed &&
+            (effectiveDistrict == null || insideTown.district == effectiveDistrict)
+        ) {
+            townArmed = false
+            lastTownName = insideTown.name
+            lastDistrictName = effectiveDistrict ?: insideTown.district
+            lastStateName = effectiveState ?: insideTown.state
+            logEvent(this, "TOWN ${insideTown.name} (${insideTown.district})")
+            if (!DriveState.welcomeVisible) banner.showTown(insideTown)
+            greeted = true
+        }
+
+        if (!greeted && effectiveState != null && effectiveState != lastStateName) {
+            val previousState = lastStateName
+            lastStateName = effectiveState
+            lastDistrictName = effectiveDistrict
+            if (previousState != null) {
+                logEvent(this, "STATE $effectiveState")
+                if (!DriveState.welcomeVisible) banner.showState(effectiveState)
+            }
+        } else if (!greeted && effectiveDistrict != null && effectiveDistrict != lastDistrictName) {
+            lastDistrictName = effectiveDistrict
+            lastStateName = effectiveState
+            logEvent(this, "DISTRICT $effectiveDistrict")
+            if (!DriveState.welcomeVisible) banner.showDistrict(effectiveDistrict)
         }
 
         // ---- small locality detection (display only, never a banner) ----
@@ -1322,6 +1365,10 @@ class WelcomeActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
     private var started = false
     private var triedFallback = false
+    private var closing = false
+
+    /** Null for the main startup video; an id when a place clip is playing. */
+    private var landmarkId: String? = null
 
     /** Fires when the player never reports "prepared" (missing file, dead USB stick, …). */
     private val watchdog = Runnable {
@@ -1345,17 +1392,29 @@ class WelcomeActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val sp = Prefs.sp(this)
-        val uri = sp.getString("video_uri", null)
+        landmarkId = intent.getStringExtra("video_landmark")
+        val uri = sp.getString(videoPrefKey(landmarkId), null)
         if (uri == null) { finish(); return }
 
-        markOnScreen(intent.getLongExtra("welcome_token", sp.getLong("welcome_token", 0L)))
+        // A place clip must not consume the startup video's pending token.
+        if (landmarkId == null) {
+            markOnScreen(intent.getLongExtra("welcome_token", sp.getLong("welcome_token", 0L)))
+        } else {
+            DriveState.welcomeVisible = true
+        }
 
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
         val vv = VideoView(this)
         video = vv
         vv.setKeepScreenOn(true)
         vv.setOnPreparedListener { mp ->
             started = true
             ui.removeCallbacks(watchdog)
+            try {
+                mp.setVideoScalingMode(android.media.MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+            } catch (_: Exception) { }
             logEvent(this, "VIDEO ready (${mp.duration / 1000}s)")
             vv.start()
         }
@@ -1365,7 +1424,8 @@ class WelcomeActivity : Activity() {
             if (!playFallback()) finishVideo()
             true
         }
-        setContentView(vv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
+        root.addView(vv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
+        setContentView(root)
         enterFullscreen()
         play(uri)
         ui.postDelayed(watchdog, 8_000L)
@@ -1385,7 +1445,7 @@ class WelcomeActivity : Activity() {
     private fun playFallback(): Boolean {
         if (triedFallback) return false
         triedFallback = true
-        val copy = internalVideoFile(this) ?: return false
+        val copy = internalVideoFile(this, landmarkId) ?: return false
         logEvent(this, "VIDEO using internal copy")
         play(Uri.fromFile(copy).toString())
         ui.removeCallbacks(watchdog)
@@ -1394,13 +1454,28 @@ class WelcomeActivity : Activity() {
     }
 
     private fun finishVideo() {
+        if (closing) return
+        closing = true
         ui.removeCallbacks(watchdog)
         DriveState.welcomeVisible = false
-        Prefs.sp(this).edit().putBoolean("welcome_pending", false).apply()
+        if (landmarkId == null) {
+            Prefs.sp(this).edit().putBoolean("welcome_pending", false).apply()
+        } else {
+            // Returning from a place clip must not immediately replay the main video.
+            DriveState.suppressWelcomeOnce = true
+        }
         finish()
         // The dashboard may not have opened behind the video (for example when
         // background app starts are restricted), so make sure it is next.
-        if (!DriveState.dashboardVisible) launchDashboard(this, "VIDEO done")
+        if (!DriveState.dashboardVisible) {
+            launchDashboard(this, if (landmarkId == null) "VIDEO done" else "PLACE VIDEO done")
+        }
+    }
+
+    /** Back must close the video the same way as a normal completion. */
+    override fun onBackPressed() {
+        logEvent(this, "VIDEO back")
+        finishVideo()
     }
 
     /**
@@ -1431,8 +1506,13 @@ class WelcomeActivity : Activity() {
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val token = intent?.getLongExtra("welcome_token", 0L) ?: 0L
-        if (token > 0L) markOnScreen(token)
+        landmarkId = intent?.getStringExtra("video_landmark")
+        if (landmarkId == null) {
+            val token = intent?.getLongExtra("welcome_token", 0L) ?: 0L
+            if (token > 0L) markOnScreen(token)
+        } else {
+            DriveState.welcomeVisible = true
+        }
         val vv = video ?: return
         if (!vv.isPlaying) vv.start()
     }
@@ -1451,7 +1531,9 @@ class WelcomeActivity : Activity() {
     override fun onDestroy() {
         ui.removeCallbacks(watchdog)
         DriveState.welcomeVisible = false
-        Prefs.sp(this).edit().putBoolean("welcome_pending", false).apply()
+        if (landmarkId == null) {
+            Prefs.sp(this).edit().putBoolean("welcome_pending", false).apply()
+        }
         video = null
         super.onDestroy()
     }

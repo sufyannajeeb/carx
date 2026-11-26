@@ -49,20 +49,87 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
-// ---------- Dark palette ----------
-private val C_BG_TOP = 0xFF071018.toInt()
-private val C_BG_MID = 0xFF0B1B28.toInt()
-private val C_BG_BOTTOM = 0xFF050B12.toInt()
-private val C_CARD_TOP = 0xFF152134.toInt()
-private val C_CARD_BOTTOM = 0xFF0F1826.toInt()
-private val C_CARD_STROKE = 0xFF243550.toInt()
-private val C_TEAL = 0xFF35E0C4.toInt()
-private val C_BLUE = 0xFF3B82F6.toInt()
-private val C_TEXT = 0xFFE8F6F4.toInt()
-private val C_MUTED = 0xFF8FA6BF.toInt()
+// ---------- App page themes ----------
+const val PREF_THEME = "app_theme"
+
+data class AppTheme(
+    val key: String,
+    val name: String,
+    val bgTop: Int,
+    val bgMid: Int,
+    val bgBottom: Int,
+    val cardTop: Int,
+    val cardBottom: Int,
+    val cardStroke: Int,
+    val accent: Int,
+    val accent2: Int,
+    val text: Int,
+    val muted: Int,
+    val input: Int,
+    val inputStroke: Int
+)
+
+val APP_THEMES = listOf(
+    AppTheme("teal", "Teal (Default)", 0xFF071018.toInt(), 0xFF0B1B28.toInt(), 0xFF050B12.toInt(), 0xFF152134.toInt(), 0xFF0F1826.toInt(), 0xFF243550.toInt(), 0xFF35E0C4.toInt(), 0xFF3B82F6.toInt(), 0xFFE8F6F4.toInt(), 0xFF8FA6BF.toInt(), 0xFF0B1522.toInt(), 0xFF2A4058.toInt()),
+    AppTheme("ocean", "Ocean Blue", 0xFF06121E.toInt(), 0xFF0A1E33.toInt(), 0xFF040B14.toInt(), 0xFF12263F.toInt(), 0xFF0D1B2E.toInt(), 0xFF244567.toInt(), 0xFF38BDF8.toInt(), 0xFF6366F1.toInt(), 0xFFEAF6FF.toInt(), 0xFF8FB3CF.toInt(), 0xFF0A1626.toInt(), 0xFF2B4A66.toInt()),
+    AppTheme("amber", "Amber", 0xFF171005.toInt(), 0xFF241806.toInt(), 0xFF0E0A04.toInt(), 0xFF2E2210.toInt(), 0xFF20180C.toInt(), 0xFF4A3820.toInt(), 0xFFFFC66D.toInt(), 0xFFF97316.toInt(), 0xFFFFF5E6.toInt(), 0xFFC8A97A.toInt(), 0xFF1C140A.toInt(), 0xFF4A3820.toInt()),
+    AppTheme("purple", "Purple", 0xFF100A1A.toInt(), 0xFF1A1028.toInt(), 0xFF0A0612.toInt(), 0xFF24183A.toInt(), 0xFF1A122B.toInt(), 0xFF3D2A5C.toInt(), 0xFFC084FC.toInt(), 0xFF6366F1.toInt(), 0xFFF4ECFF.toInt(), 0xFFB39DCC.toInt(), 0xFF160F22.toInt(), 0xFF3D2A5C.toInt()),
+    AppTheme("green", "Emerald", 0xFF06140E.toInt(), 0xFF0A2017.toInt(), 0xFF040D0A.toInt(), 0xFF112C22.toInt(), 0xFF0C2019.toInt(), 0xFF245040.toInt(), 0xFF34D399.toInt(), 0xFF22C55E.toInt(), 0xFFE9FFF6.toInt(), 0xFF8FC7AE.toInt(), 0xFF091912.toInt(), 0xFF245040.toInt()),
+    AppTheme("rose", "Rose", 0xFF1A0A10.toInt(), 0xFF281017.toInt(), 0xFF12070B.toInt(), 0xFF331824.toInt(), 0xFF26121B.toInt(), 0xFF5C2A40.toInt(), 0xFFFB7185.toInt(), 0xFFF43F5E.toInt(), 0xFFFFF0F4.toInt(), 0xFFD0A0AE.toInt(), 0xFF1E0E16.toInt(), 0xFF5C2A40.toInt())
+)
+
+private var currentTheme: AppTheme = APP_THEMES[0]
+
+private var C_BG_TOP = currentTheme.bgTop
+private var C_BG_MID = currentTheme.bgMid
+private var C_BG_BOTTOM = currentTheme.bgBottom
+private var C_CARD_TOP = currentTheme.cardTop
+private var C_CARD_BOTTOM = currentTheme.cardBottom
+private var C_CARD_STROKE = currentTheme.cardStroke
+private var C_TEAL = currentTheme.accent
+private var C_BLUE = currentTheme.accent2
+private var C_TEXT = currentTheme.text
+private var C_MUTED = currentTheme.muted
 private val C_DANGER = 0xFFFF8A8A.toInt()
-private val C_INPUT = 0xFF0B1522.toInt()
-private val C_INPUT_STROKE = 0xFF2A4058.toInt()
+private val C_ON_ACCENT = 0xFF04121A.toInt()
+private var C_INPUT = currentTheme.input
+private var C_INPUT_STROKE = currentTheme.inputStroke
+
+/** Read-only palette access for the custom views and the floating overlay. */
+internal fun activeTheme(): AppTheme = currentTheme
+
+/** Color with a new alpha channel, derived from the active palette. */
+internal fun alphaColor(color: Int, alpha: Int): Int =
+    Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color))
+
+/** Blend two palette colors; [bWeight] is how much of [b] to keep. */
+internal fun mixColors(a: Int, b: Int, bWeight: Float): Int {
+    val t = bWeight.coerceIn(0f, 1f)
+    val s = 1f - t
+    return Color.argb(
+        (Color.alpha(a) * s + Color.alpha(b) * t).roundToInt(),
+        (Color.red(a) * s + Color.red(b) * t).roundToInt(),
+        (Color.green(a) * s + Color.green(b) * t).roundToInt(),
+        (Color.blue(a) * s + Color.blue(b) * t).roundToInt()
+    )
+}
+
+fun applyAppTheme(context: android.content.Context) {
+    val key = Prefs.sp(context).getString(PREF_THEME, "teal") ?: "teal"
+    currentTheme = APP_THEMES.firstOrNull { it.key == key } ?: APP_THEMES[0]
+    C_BG_TOP = currentTheme.bgTop
+    C_BG_MID = currentTheme.bgMid
+    C_BG_BOTTOM = currentTheme.bgBottom
+    C_CARD_TOP = currentTheme.cardTop
+    C_CARD_BOTTOM = currentTheme.cardBottom
+    C_CARD_STROKE = currentTheme.cardStroke
+    C_TEAL = currentTheme.accent
+    C_BLUE = currentTheme.accent2
+    C_TEXT = currentTheme.text
+    C_MUTED = currentTheme.muted
+    C_INPUT = currentTheme.input
+    C_INPUT_STROKE = currentTheme.inputStroke
+}
 
 // ---------- Main UI ----------
 class MainActivity : Activity() {
@@ -78,11 +145,17 @@ class MainActivity : Activity() {
     private lateinit var navContainer: LinearLayout
     private var selected = 0
 
+    /** Sidebar pages in visit order, so the physical Back button can walk back. */
+    private val pageHistory = mutableListOf(0)
+
     /** True between onStart and onStop — a real app-open, not a dialog resume. */
     private var foregroundEntry = false
 
     /** Set when the video was just launched so returning from it does not replay. */
     private var skipVideoOnNextResume = false
+
+    /** Which place's clip the video picker is currently choosing for (null = main). */
+    private var videoTarget: String? = null
 
     private val ui = Handler(Looper.getMainLooper())
     private var gauge: SpeedGaugeView? = null
@@ -226,18 +299,28 @@ class MainActivity : Activity() {
         return (place?.name ?: city?.name)?.uppercase() ?: "SEARCHING…"
     }
 
-    /** "Near Changanassery • Kottayam district", always title case for readability. */
+    /** "Near Changanassery • Kottayam district • Kerala", always title case for readability. */
     private fun localityContext(): String {
-        val city = DriveState.currentCity ?: return when {
-            DriveState.currentPlace != null -> "Local area • offline GPS"
-            else -> "Detecting place offline from GPS"
+        val stateName = DriveState.currentState?.takeIf { it.isNotBlank() }
+        val state = if (stateName.isNullOrBlank()) "" else " • $stateName"
+        val city = DriveState.currentCity
+        if (city == null) {
+            val district = DriveState.currentDistrict
+            return when {
+                !district.isNullOrBlank() -> "$district district$state"
+                DriveState.currentPlace != null -> "Local area • offline GPS"
+                else -> "Detecting place offline from GPS"
+            }
         }
         val place = DriveState.currentPlace
         val homeTown = if (city.name == HOMETOWN) " • Home town" else ""
+        val district = DriveState.currentDistrict ?: city.district
+        val resolvedState = stateName ?: city.state
+        val resolvedStateText = if (resolvedState.isNotBlank()) " • $resolvedState" else ""
         return if (place != null && !place.name.equals(city.name, ignoreCase = true)) {
-            "Near ${city.name} • ${city.district} district$homeTown"
+            "Near ${city.name} • $district district$resolvedStateText$homeTown"
         } else {
-            "${city.district} district$homeTown"
+            "$district district$resolvedStateText$homeTown"
         }
     }
 
@@ -248,8 +331,12 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
+    private var rootView: LinearLayout? = null
+    private var headerView: View? = null
+
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        applyAppTheme(this)
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
 
@@ -260,6 +347,7 @@ class MainActivity : Activity() {
                 intArrayOf(C_BG_TOP, C_BG_MID, C_BG_BOTTOM)
             )
         }
+        rootView = root
         root.setOnApplyWindowInsetsListener { v, insets ->
             @Suppress("DEPRECATION")
             v.setPadding(
@@ -271,7 +359,9 @@ class MainActivity : Activity() {
             insets
         }
 
-        root.addView(buildHeader(), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        headerView = buildHeader().also {
+            root.addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
 
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -297,13 +387,36 @@ class MainActivity : Activity() {
 
         applyHomeAlias()
         buildNav()
+        pageHistory.clear()
+        pageHistory.add(0)
         select(0)
+    }
+
+    /**
+     * A palette change has to reach every view, not only the page body: the header
+     * and the sidebar are built from color snapshots, so they are rebuilt here too.
+     */
+    private fun refreshTheme() {
+        val root = rootView ?: return
+        root.background = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(C_BG_TOP, C_BG_MID, C_BG_BOTTOM)
+        )
+        headerView?.let { root.removeView(it) }
+        headerView = buildHeader()
+        root.addView(headerView, 0, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        select(selected)
     }
 
     override fun onResume() {
         super.onResume()
         if (!::content.isInitialized) return
         DriveState.dashboardVisible = true
+        // Returning from an airport/tourist-spot clip is not an app open.
+        if (DriveState.suppressWelcomeOnce) {
+            DriveState.suppressWelcomeOnce = false
+            skipVideoOnNextResume = true
+        }
         // Play the welcome video whenever the app comes to the foreground. The
         // saved repeat interval decides whether it is actually due, and the skip
         // flag stops the return from the video itself from starting it again.
@@ -358,7 +471,7 @@ class MainActivity : Activity() {
 
         val logo = TextView(this).apply {
             text = "CX"
-            setTextColor(0xFF04121A.toInt())
+            setTextColor(C_ON_ACCENT)
             textSize = 18f
             gravity = Gravity.CENTER
             typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
@@ -375,7 +488,7 @@ class MainActivity : Activity() {
         }
         titles.addView(TextView(this).apply {
             text = "CARX"
-            setTextColor(Color.WHITE)
+            setTextColor(C_TEXT)
             textSize = 22f
             letterSpacing = 0.10f
             typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
@@ -411,17 +524,20 @@ class MainActivity : Activity() {
                 background = if (active) {
                     GradientDrawable(
                         GradientDrawable.Orientation.TL_BR,
-                        intArrayOf(0xFF153A44.toInt(), 0xFF102C3A.toInt())
+                        intArrayOf(
+                            mixColors(C_CARD_TOP, C_TEAL, 0.38f),
+                            mixColors(C_CARD_BOTTOM, C_TEAL, 0.18f)
+                        )
                     ).apply {
                         cornerRadius = dp(16).toFloat()
-                        setStroke(dp(1), 0xFF2E7D75.toInt())
+                        setStroke(dp(1), mixColors(C_CARD_STROKE, C_TEAL, 0.6f))
                     }
                 } else {
                     rounded(0x00000000, 16)
                 }
                 isClickable = true
                 isFocusable = true
-                setOnClickListener { select(index) }
+                setOnClickListener { navigateTo(index) }
             }
             item.addView(View(this).apply {
                 background = rounded(if (active) C_TEAL else 0x00000000, 2)
@@ -443,7 +559,7 @@ class MainActivity : Activity() {
             })
             texts.addView(TextView(this).apply {
                 text = sub
-                setTextColor(if (active) 0xFF9AD9CE.toInt() else 0xFF6E8399.toInt())
+                setTextColor(if (active) mixColors(C_TEXT, C_TEAL, 0.6f) else C_MUTED)
                 textSize = 11f
                 setPadding(0, dp(3), 0, 0)
             })
@@ -456,7 +572,7 @@ class MainActivity : Activity() {
         navContainer.addView(Space(this), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         navContainer.addView(TextView(this).apply {
             text = "NO INTERNET REQUIRED\nGPS ONLY • AUTO-START ON BOOT"
-            setTextColor(0xFF566B80.toInt())
+            setTextColor(C_MUTED)
             textSize = 10f
             letterSpacing = 0.1f
             setPadding(dp(18), dp(10), dp(18), dp(8))
@@ -503,6 +619,37 @@ class MainActivity : Activity() {
         ticker.run()
     }
 
+    /**
+     * A sidebar tap remembers where the driver came from. Revisiting a page that
+     * is already in the history trims the stack to it, so Back always retraces
+     * the actual route instead of exiting the app from a settings screen.
+     */
+    private fun navigateTo(index: Int) {
+        if (index == selected) return
+        val existing = pageHistory.indexOf(index)
+        if (existing >= 0) {
+            while (pageHistory.lastIndex > existing) {
+                pageHistory.removeAt(pageHistory.lastIndex)
+            }
+        } else {
+            pageHistory.add(index)
+        }
+        logEvent(this, "NAV -> $index (history ${pageHistory.joinToString(">")})")
+        select(index)
+    }
+
+    override fun onBackPressed() {
+        if (pageHistory.size > 1) {
+            pageHistory.removeAt(pageHistory.lastIndex)
+            val previous = pageHistory.last()
+            logEvent(this, "BACK -> $previous")
+            select(previous)
+            return
+        }
+        // Already on the dashboard: let Android leave the app normally.
+        super.onBackPressed()
+    }
+
     // ---------- Page helpers ----------
     private fun page(build: (LinearLayout) -> Unit): View {
         val scroll = ScrollView(this).apply {
@@ -537,7 +684,7 @@ class MainActivity : Activity() {
         }
         c.addView(TextView(this).apply {
             text = title
-            setTextColor(0xFF6FE9D2.toInt())
+            setTextColor(C_TEAL)
             textSize = 12f
             letterSpacing = 0.14f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -592,7 +739,7 @@ class MainActivity : Activity() {
                     intArrayOf(-android.R.attr.state_checked),
                     intArrayOf(android.R.attr.state_checked)
                 ),
-                intArrayOf(C_INPUT_STROKE, 0xFF1E7F72.toInt())
+                intArrayOf(C_INPUT_STROKE, mixColors(C_INPUT_STROKE, C_TEAL, 0.8f))
             )
             setOnCheckedChangeListener { _, on -> onChange(on) }
         }
@@ -605,9 +752,9 @@ class MainActivity : Activity() {
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         setPadding(dp(10), dp(5), dp(10), dp(5))
         background = rounded(
-            if (ok) 0x1A35E0C4 else 0x1AFF6B6B,
+            alphaColor(if (ok) C_TEAL else C_DANGER, 0x1A),
             20,
-            if (ok) 0x5535E0C4 else 0x55FF6B6B
+            alphaColor(if (ok) C_TEAL else C_DANGER, 0x55)
         )
     }
 
@@ -618,7 +765,7 @@ class MainActivity : Activity() {
         letterSpacing = 0.12f
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         setPadding(dp(12), dp(7), dp(12), dp(7))
-        background = rounded(0x1A35E0C4, 20, 0x5535E0C4)
+        background = rounded(alphaColor(C_TEAL, 0x1A), 20, alphaColor(C_TEAL, 0x55))
     }
 
     private fun label(text: String): TextView = TextView(this).apply {
@@ -631,7 +778,7 @@ class MainActivity : Activity() {
     }
 
     private fun divider(): View = View(this).apply {
-        setBackgroundColor(0x1A8FA6BF)
+        setBackgroundColor(alphaColor(C_TEAL, 0x1A))
         layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(1)).apply {
             topMargin = dp(14)
             bottomMargin = dp(2)
@@ -649,14 +796,14 @@ class MainActivity : Activity() {
             minimumHeight = dp(50)
             minWidth = 0
             setPadding(dp(18), dp(10), dp(18), dp(10))
-            setTextColor(if (primary) 0xFF04121A.toInt() else 0xFFCFE8E2.toInt())
+            setTextColor(if (primary) C_ON_ACCENT else C_TEXT)
             background = if (primary) {
                 GradientDrawable(
                     GradientDrawable.Orientation.TL_BR,
                     intArrayOf(C_TEAL, C_BLUE)
                 ).apply { cornerRadius = dp(14).toFloat() }
             } else {
-                rounded(0x00000000, 14, 0xFF2E4A5E.toInt())
+                rounded(0x00000000, 14, C_INPUT_STROKE)
             }
             setOnClickListener { onClick() }
         }
@@ -704,7 +851,7 @@ class MainActivity : Activity() {
         val tile = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(pad), dp(if (compact) 8 else 14), dp(pad), dp(if (compact) 8 else 14))
-            background = rounded(C_INPUT, 16, 0xFF1E2F45.toInt())
+            background = rounded(C_INPUT, 16, C_INPUT_STROKE)
         }
         tile.addView(TextView(this).apply {
             text = labelText
@@ -721,7 +868,7 @@ class MainActivity : Activity() {
         }
         val value = TextView(this).apply {
             text = initial
-            setTextColor(Color.WHITE)
+            setTextColor(C_TEXT)
             textSize = if (compact) 21f else 26f
             typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
             maxLines = 1
@@ -762,7 +909,7 @@ class MainActivity : Activity() {
         val here = card("YOU ARE HERE", null, padH = 18, padV = 12)
         dashCityValue = TextView(this).apply {
             text = "SEARCHING…"
-            setTextColor(Color.WHITE)
+            setTextColor(C_TEXT)
             textSize = if (shortScreen) 30f else 38f
             letterSpacing = 0.02f
             typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
@@ -777,7 +924,7 @@ class MainActivity : Activity() {
         here.addView(dashCityValue)
         dashDistrictValue = TextView(this).apply {
             text = "Detecting place offline from GPS"
-            setTextColor(0xFF8FE9D8.toInt())
+            setTextColor(C_TEAL)
             textSize = 13f
             letterSpacing = 0.02f
             maxLines = 1
@@ -847,7 +994,7 @@ class MainActivity : Activity() {
         }
         footerTexts.addView(gpsValue)
         tripWindowValue = TextView(this).apply {
-            text = "Trip resets in 24 h"
+            text = "Trip resets at 12:00 AM"
             setTextColor(C_MUTED)
             textSize = 10f
             setPadding(0, dp(1), 0, 0)
@@ -1000,7 +1147,7 @@ class MainActivity : Activity() {
                             ),
                             TextView(this).apply {
                                 text = "${formatKmPerL(r.kmPerL)} km/l"
-                                setTextColor(Color.WHITE)
+                                setTextColor(C_TEXT)
                                 textSize = 18f
                                 typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
                             }
@@ -1027,9 +1174,9 @@ class MainActivity : Activity() {
         EditText(this).apply {
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
             hint = hintText
-            setHintTextColor(0xFF566B80.toInt())
+            setHintTextColor(C_MUTED)
             setText(initial)
-            setTextColor(Color.WHITE)
+            setTextColor(C_TEXT)
             textSize = 20f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setSingleLine(true)
@@ -1104,7 +1251,7 @@ class MainActivity : Activity() {
             )
             cityValue = TextView(this).apply {
                 text = "SEARCHING…"
-                setTextColor(Color.WHITE)
+                setTextColor(C_TEXT)
                 textSize = 38f
                 letterSpacing = 0.02f
                 typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
@@ -1113,7 +1260,7 @@ class MainActivity : Activity() {
             current.addView(cityValue)
             districtValue = TextView(this).apply {
                 text = "Detecting place offline from GPS"
-                setTextColor(0xFF8FE9D8.toInt())
+                setTextColor(C_TEAL)
                 textSize = 14f
                 letterSpacing = 0.02f
                 setPadding(0, dp(5), 0, 0)
@@ -1157,7 +1304,7 @@ class MainActivity : Activity() {
             )
             home.addView(settingRow(
                 "Distance to home",
-                "A green banner appears as soon as you are within 10 m of home, from any direction.",
+                "A full-screen green welcome appears as soon as you are within 10 m of home, from any direction.",
                 TextView(this).apply {
                     homeDistanceValue = this
                     text = "—"
@@ -1300,7 +1447,104 @@ class MainActivity : Activity() {
                 toast("Timer reset — the next time carx opens the video will play")
             }
             addCard(list, video)
+            addCard(list, placeVideosCard(sp))
         }
+    }
+
+    /** Per-place clips for airports and tourist spots, stored inside the app. */
+    private fun placeVideosCard(sp: SharedPreferences): LinearLayout {
+        val card = card(
+            "AIRPORT & TOURIST ARRIVALS",
+            "A welcome banner fires at each place. Assign a clip to play it after the banner."
+        )
+        card.addView(settingRow(
+            "Play arrival clips",
+            "Only places with an assigned clip show a video.",
+            toggle(sp.getBoolean("place_video_enabled", true)) { on ->
+                sp.edit().putBoolean("place_video_enabled", on).apply()
+            }
+        ))
+        card.addView(divider())
+        card.addView(label("CHOOSE A PLACE"))
+
+        var chosen = 0
+        val adapter = object : ArrayAdapter<String>(
+            this,
+            android.R.layout.simple_spinner_item,
+            LANDMARKS.map { it.label }
+        ) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = super.getView(position, convertView, parent) as TextView
+                tv.setTextColor(C_TEXT)
+                tv.textSize = 14f
+                tv.setPadding(dp(14), dp(10), dp(14), dp(10))
+                return tv
+            }
+
+            override fun getDropDownView(
+                position: Int,
+                convertView: View?,
+                parent: ViewGroup
+            ): View {
+                val tv = super.getDropDownView(position, convertView, parent) as TextView
+                tv.setTextColor(C_TEXT)
+                tv.textSize = 14f
+                tv.setPadding(dp(18), dp(12), dp(18), dp(12))
+                return tv
+            }
+        }
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        val spinner = Spinner(this).apply {
+            this.adapter = adapter
+            background = rounded(C_INPUT, 14, C_INPUT_STROKE)
+            setPopupBackgroundDrawable(rounded(C_INPUT, 14, C_INPUT_STROKE))
+        }
+        card.addView(spinner, LinearLayout.LayoutParams(MATCH_PARENT, dp(52)).apply {
+            topMargin = dp(6)
+        })
+
+        val status = TextView(this).apply {
+            textSize = 12f
+            setPadding(0, dp(10), 0, dp(2))
+            typeface = Typeface.MONOSPACE
+        }
+        fun updateStatus() {
+            val id = LANDMARKS[chosen].id
+            val stored = sp.getString(videoPrefKey(id), null)
+            status.setTextColor(if (stored == null) C_DANGER else C_TEAL)
+            status.text = if (stored == null) {
+                "No clip assigned for ${LANDMARKS[chosen].label}"
+            } else {
+                (sp.getString(videoLabelPrefKey(id), null) ?: "Saved clip") +
+                        "\nStored inside carx — works offline"
+            }
+        }
+        updateStatus()
+        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                chosen = pos
+                updateStatus()
+            }
+
+            override fun onNothingSelected(p: AdapterView<*>?) { }
+        }
+        card.addView(status)
+        addButton(card, "Choose clip for selected place") {
+            pickVideo(LANDMARKS[chosen].id)
+        }
+        addButton(card, "Clear selected clip") {
+            val id = LANDMARKS[chosen].id
+            sp.edit()
+                .remove(videoPrefKey(id))
+                .remove(videoLabelPrefKey(id))
+                .apply()
+            filesDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.startsWith(videoFilePrefix(id))) f.delete()
+            }
+            updateStatus()
+            toast("Clip removed for ${LANDMARKS[chosen].label}")
+        }
+        return card
     }
 
     private fun intervalSpinner(sp: SharedPreferences): Spinner {
@@ -1314,7 +1558,7 @@ class MainActivity : Activity() {
         ) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val tv = super.getView(position, convertView, parent) as TextView
-                tv.setTextColor(Color.WHITE)
+                tv.setTextColor(C_TEXT)
                 tv.textSize = 15f
                 tv.setPadding(dp(14), dp(10), dp(14), dp(10))
                 return tv
@@ -1326,7 +1570,7 @@ class MainActivity : Activity() {
                 parent: ViewGroup
             ): View {
                 val tv = super.getDropDownView(position, convertView, parent) as TextView
-                tv.setTextColor(0xFFE6F7F4.toInt())
+                tv.setTextColor(C_TEXT)
                 tv.textSize = 15f
                 tv.setPadding(dp(18), dp(12), dp(18), dp(12))
                 return tv
@@ -1338,7 +1582,7 @@ class MainActivity : Activity() {
             this.adapter = adapter
             setSelection(index)
             background = rounded(C_INPUT, 14, C_INPUT_STROKE)
-            setPopupBackgroundDrawable(rounded(0xFF101A29.toInt(), 14, C_INPUT_STROKE))
+            setPopupBackgroundDrawable(rounded(C_INPUT, 14, C_INPUT_STROKE))
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(
                     parent: AdapterView<*>?,
@@ -1356,7 +1600,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun pickVideo() {
+    private fun pickVideo(landmarkId: String? = null) {
+        videoTarget = landmarkId
         startActivityForResult(
             Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
@@ -1387,7 +1632,7 @@ class MainActivity : Activity() {
             setup.addView(divider())
             setup.addView(settingRow(
                 "Display over other apps",
-                "Required for the full-screen city welcome and the mini dashboard.",
+                "Required for the full-screen town, district & home welcome and the mini dashboard.",
                 statusPill(Settings.canDrawOverlays(this@MainActivity))
             ))
             addButton(setup, "Allow display over other apps") { openOverlaySettings() }
@@ -1420,27 +1665,61 @@ class MainActivity : Activity() {
             ))
             addButton(setup, "Disable battery optimization") { requestIgnoreBattery() }
 
-            if (Build.VERSION.SDK_INT >= 33) {
-                setup.addView(divider())
-                setup.addView(settingRow(
-                    "Notifications",
-                    "Shows the “carx running” status notification.",
-                    statusPill(hasNotifications())
-                ))
-                addButton(setup, "Allow notifications") {
-                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
-                }
-            }
             addCard(list, setup)
+
+            val themeCard = card(
+                "PAGE THEME",
+                "Choose a color theme for the whole app, including the menu bar."
+            )
+            val selectedKey = Prefs.sp(this).getString(PREF_THEME, "teal") ?: "teal"
+            var row: LinearLayout? = null
+            APP_THEMES.forEachIndexed { index, t ->
+                if (index % 3 == 0) {
+                    row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(0, dp(8), 0, 0)
+                    }
+                    themeCard.addView(row)
+                }
+                val isSel = t.key == selectedKey
+                val chip = TextView(this).apply {
+                    text = t.name
+                    gravity = Gravity.CENTER
+                    setTextColor(if (isSel) C_ON_ACCENT else C_TEXT)
+                    textSize = 12f
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    setPadding(dp(10), dp(12), dp(10), dp(12))
+                    background = if (isSel) {
+                        GradientDrawable(
+                            GradientDrawable.Orientation.TL_BR,
+                            intArrayOf(t.accent, t.accent2)
+                        ).apply { cornerRadius = dp(14).toFloat() }
+                    } else {
+                        rounded(t.cardTop, 14, t.accent)
+                    }
+                    isClickable = true
+                    setOnClickListener {
+                        Prefs.sp(this@MainActivity).edit().putString(PREF_THEME, t.key).apply()
+                        applyAppTheme(this@MainActivity)
+                        refreshTheme()
+                        toast("Theme set: ${t.name}")
+                    }
+                }
+                row?.addView(chip, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                    marginEnd = if (index % 3 == 2) 0 else dp(8)
+                    bottomMargin = dp(8)
+                })
+            }
+            addCard(list, themeCard)
 
             val miniCard = card(
                 "MINI DASHBOARD",
-                "A small floating card over maps, music and other apps — speed, place, " +
-                        "driving time, distance and average speed. Drag it anywhere, tap × to hide."
+                "A slim header strip across the top of the home screen or other apps — speed, place, " +
+                        "driving time, distance and average speed. Drag it up or down, tap × to hide."
             )
             miniCard.addView(settingRow(
                 "Show over other apps",
-                "Stays visible while another app is in front. It hides when carx opens.",
+                "Stays visible as a header strip while another app or the home screen is in front. It hides when carx opens.",
                 toggle(Prefs.sp(this).getBoolean(PREF_MINI_DASHBOARD, false)) { on ->
                     Prefs.sp(this).edit().putBoolean(PREF_MINI_DASHBOARD, on).apply()
                     if (on && !Settings.canDrawOverlays(this)) {
@@ -1453,7 +1732,7 @@ class MainActivity : Activity() {
             if (!Settings.canDrawOverlays(this)) {
                 miniCard.addView(TextView(this).apply {
                     text = "Needs “Display over other apps” — the same permission used by the " +
-                            "full-screen city welcome."
+                            "town, district and home welcome."
                     setTextColor(C_DANGER)
                     textSize = 12f
                     setPadding(0, dp(8), 0, 0)
@@ -1511,7 +1790,8 @@ class MainActivity : Activity() {
             boot.addView(infoText(
                 "• Starts the GPS service automatically on boot.\n" +
                         "• Opens the dashboard again several times after boot if the launcher is slow.\n" +
-                        "• Shows a full-screen “Welcome to <city>” splash.\n" +
+                        "• Shows an amber “You have entered <district> District” splash at a district border.\n" +
+                        "• Shows a teal “Welcome to <town>” splash when you reach a town (about 1 km).\n" +
                         "• Plays the welcome video when carx opens (not directly on reboot).\n" +
                         "• Restarts itself if the system stops it."
             ))
@@ -1530,6 +1810,12 @@ class MainActivity : Activity() {
                         "screen” above — that is the only 100% reliable auto-start. Some units " +
                         "also need “Auto start” or “Startup manager” allowed in device settings."
             ))
+            boot.addView(divider())
+            boot.addView(infoText(
+                "Offline place data: © OpenStreetMap contributors (ODbL 1.0). " +
+                        "District boundaries: geoBoundaries India ADM2 (ODbL 1.0), " +
+                        "state labels from ADM1 (CC BY 2.5 IN)."
+            ))
             addCard(list, boot)
         }
     }
@@ -1539,7 +1825,7 @@ class MainActivity : Activity() {
         return page { list ->
             val log = card(
                 "EVENT LOG",
-                "Rolling 24-hour history. Older entries are replaced automatically."
+                "Today’s events only. Everything is replaced at 12:00 AM local time."
             )
             val buttons = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1558,12 +1844,12 @@ class MainActivity : Activity() {
 
             val text = readLog(this)
             log.addView(TextView(this).apply {
-                this.text = text.ifBlank { "No events in the last 24 hours." }
-                setTextColor(0xFFB8F3E8.toInt())
+                this.text = text.ifBlank { "No events today (since 12:00 AM)." }
+                setTextColor(C_TEXT)
                 textSize = 12f
                 typeface = Typeface.MONOSPACE
                 setPadding(dp(14), dp(14), dp(14), dp(14))
-                background = rounded(0xFF0B1320.toInt(), 14, 0xFF1E2F45.toInt())
+                background = rounded(C_INPUT, 14, C_INPUT_STROKE)
                 setTextIsSelectable(true)
             }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 topMargin = dp(12)
@@ -1580,11 +1866,6 @@ class MainActivity : Activity() {
     private fun hasBackgroundLocation(): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
                 checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) ==
-                PackageManager.PERMISSION_GRANTED
-
-    private fun hasNotifications(): Boolean =
-        Build.VERSION.SDK_INT < 33 ||
-                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
                 PackageManager.PERMISSION_GRANTED
 
     private fun videoReady(): Boolean {
@@ -1715,7 +1996,9 @@ class MainActivity : Activity() {
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
             } catch (_: Exception) { }
-            importVideo(uri)
+            val target = videoTarget
+            videoTarget = null
+            importVideo(uri, target)
         }
     }
 
@@ -1725,11 +2008,15 @@ class MainActivity : Activity() {
      * that is the most common reason the startup video "does not play" on a real
      * head unit. The private copy always plays.
      */
-    private fun importVideo(uri: Uri) {
+    private fun importVideo(uri: Uri, landmarkId: String? = null) {
         toast("Saving video…")
         val name = queryDisplayName(uri)
+        val place = landmarkId?.let { id ->
+            LANDMARKS.firstOrNull { it.id == id }?.label ?: id
+        }
         Thread {
-            val dest = File(filesDir, "welcome_video" + extensionOf(name))
+            val prefix = videoFilePrefix(landmarkId)
+            val dest = File(filesDir, prefix + extensionOf(name))
             val ok = try {
                 contentResolver.openInputStream(uri)?.use { input ->
                     dest.outputStream().use { output -> input.copyTo(output) }
@@ -1742,23 +2029,23 @@ class MainActivity : Activity() {
                 val sp = Prefs.sp(this)
                 if (ok) {
                     filesDir.listFiles()?.forEach { f ->
-                        if (f.isFile && f.name.startsWith("welcome_video") && f != dest) {
+                        if (f.isFile && f.name.startsWith(prefix) && f != dest) {
                             f.delete()
                         }
                     }
                     sp.edit()
-                        .putString("video_uri", Uri.fromFile(dest).toString())
-                        .putString("video_label", name ?: dest.name)
+                        .putString(videoPrefKey(landmarkId), Uri.fromFile(dest).toString())
+                        .putString(videoLabelPrefKey(landmarkId), name ?: dest.name)
                         .apply()
-                    logEvent(this, "VIDEO saved (${dest.length() / 1024} KB)")
-                    toast("Video saved — it will play at startup")
+                    logEvent(this, "VIDEO saved for ${place ?: "startup"} (${dest.length() / 1024} KB)")
+                    toast("Video saved for ${place ?: "startup"} — stored offline")
                 } else {
                     // Keep the document URI rather than losing the driver's choice.
                     sp.edit()
-                        .putString("video_uri", uri.toString())
-                        .putString("video_label", name)
+                        .putString(videoPrefKey(landmarkId), uri.toString())
+                        .putString(videoLabelPrefKey(landmarkId), name)
                         .apply()
-                    toast("Could not copy the video — using the picked file")
+                    toast("Could not copy the clip — using the picked file")
                 }
                 select(3)
             }

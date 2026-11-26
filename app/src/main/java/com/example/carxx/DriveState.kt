@@ -20,6 +20,12 @@ object DriveState {
 
     /** Small place name shown on the dashboard (no banner is raised for it). */
     @Volatile var currentPlace: Place? = null
+
+    /** Current district from the bundled boundary polygons (falls back to nearest city). */
+    @Volatile var currentDistrict: String? = null
+
+    /** Current state from the bundled boundary polygons (falls back to nearest city). */
+    @Volatile var currentState: String? = null
     @Volatile var serviceRunning = false
 
     /** True while MainActivity is on screen; used to avoid re-opening it. */
@@ -28,24 +34,27 @@ object DriveState {
     /** True while the full-screen welcome video owns the screen. */
     @Volatile var welcomeVisible = false
 
+    /** Set by a place clip so the main startup video does not replay on return. */
+    @Volatile var suppressWelcomeOnce = false
+
     /** True while the full-screen city splash is drawn over other apps. */
     @Volatile var citySplashVisible = false
 
     val avgKmh: Float
         get() = if (tripSeconds > 5) (tripKm / (tripSeconds / 3600.0)).toFloat() else 0f
 
-    /** Minutes left before the 24-hour trip window resets, or -1 when unknown. */
+    /** Minutes left before the trip data is replaced at the next 12:00 AM. */
     val tripMinutesLeft: Long
         get() {
             if (tripStartedAt <= 0L) return -1
-            val left = tripStartedAt + RETENTION_MS - System.currentTimeMillis()
-            return (left / 60_000L).coerceAtLeast(0L)
+            val now = System.currentTimeMillis()
+            return ((nextLocalDay(now) - now) / 60_000L).coerceAtLeast(0L)
         }
 
     fun resetTrip() {
         tripKm = 0.0
         tripSeconds = 0L
-        tripStartedAt = System.currentTimeMillis()
+        tripStartedAt = startOfLocalDay(System.currentTimeMillis())
         moving = false
     }
 }

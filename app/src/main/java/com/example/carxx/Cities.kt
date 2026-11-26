@@ -11,7 +11,8 @@ data class City(
     val name: String,
     val district: String,
     val lat: Double,
-    val lng: Double
+    val lng: Double,
+    val state: String = "Kerala"
 )
 
 // The user's home (house) — not the same as the home town.
@@ -138,24 +139,39 @@ val CITIES = listOf(
     City("Manjeshwar", "Kasaragod", 12.7100, 74.8800),
 
     // ---- Nearby cities outside Kerala ----
-    City("Coimbatore", "Coimbatore", 11.0168, 76.9558),
-    City("Tiruppur", "Tiruppur", 11.1085, 77.3411),
-    City("Erode", "Erode", 11.3410, 77.7172),
-    City("Salem", "Salem", 11.6643, 78.1460),
-    City("Madurai", "Madurai", 9.9252, 78.1198),
-    City("Dindigul", "Dindigul", 10.3673, 77.9803),
-    City("Theni", "Theni", 10.0104, 77.4768),
-    City("Kanyakumari", "Kanyakumari", 8.0883, 77.5385),
-    City("Nagercoil", "Kanyakumari", 8.1833, 77.4119),
-    City("Tirunelveli", "Tirunelveli", 8.7139, 77.7567),
-    City("Thoothukudi", "Thoothukudi", 8.7642, 78.1348),
-    City("Ooty", "Nilgiris", 11.4102, 76.6950),
-    City("Kodaikanal", "Dindigul", 10.2381, 77.4892),
-    City("Mangaluru", "Dakshina Kannada", 12.9141, 74.8560),
-    City("Udupi", "Udupi", 13.3409, 74.7421),
-    City("Bengaluru", "Bengaluru", 12.9716, 77.5946),
-    City("Mysuru", "Mysuru", 12.2958, 76.6394),
-    City("Chennai", "Chennai", 13.0827, 80.2707)
+    City("Coimbatore", "Coimbatore", 11.0168, 76.9558, "Tamil Nadu"),
+    City("Pollachi", "Coimbatore", 10.6609, 77.0085, "Tamil Nadu"),
+    City("Tiruppur", "Tiruppur", 11.1085, 77.3411, "Tamil Nadu"),
+    City("Erode", "Erode", 11.3410, 77.7172, "Tamil Nadu"),
+    City("Salem", "Salem", 11.6643, 78.1460, "Tamil Nadu"),
+    City("Madurai", "Madurai", 9.9252, 78.1198, "Tamil Nadu"),
+    City("Dindigul", "Dindigul", 10.3673, 77.9803, "Tamil Nadu"),
+    City("Theni", "Theni", 10.0104, 77.4768, "Tamil Nadu"),
+    City("Cumbum", "Theni", 9.7347, 77.2847, "Tamil Nadu"),
+    City("Bodinayakanur", "Theni", 10.0117, 77.3490, "Tamil Nadu"),
+    City("Kanyakumari", "Kanyakumari", 8.0883, 77.5385, "Tamil Nadu"),
+    City("Nagercoil", "Kanyakumari", 8.1833, 77.4119, "Tamil Nadu"),
+    City("Tirunelveli", "Tirunelveli", 8.7139, 77.7567, "Tamil Nadu"),
+    City("Thoothukudi", "Thoothukudi", 8.7642, 78.1348, "Tamil Nadu"),
+    City("Tenkasi", "Tenkasi", 8.9600, 77.3152, "Tamil Nadu"),
+    City("Sengottai", "Tenkasi", 8.9731, 77.2444, "Tamil Nadu"),
+    City("Rajapalayam", "Virudhunagar", 9.4520, 77.5533, "Tamil Nadu"),
+    City("Srivilliputhur", "Virudhunagar", 9.5120, 77.6330, "Tamil Nadu"),
+    City("Virudhunagar", "Virudhunagar", 9.5875, 77.9514, "Tamil Nadu"),
+    City("Rameswaram", "Ramanathapuram", 9.2885, 79.3127, "Tamil Nadu"),
+    City("Ramanathapuram", "Ramanathapuram", 9.3639, 78.8395, "Tamil Nadu"),
+    City("Karaikudi", "Sivaganga", 10.0661, 78.7675, "Tamil Nadu"),
+    City("Tiruchirappalli", "Tiruchirappalli", 10.7905, 78.7047, "Tamil Nadu"),
+    City("Ooty", "Nilgiris", 11.4102, 76.6950, "Tamil Nadu"),
+    City("Coonoor", "Nilgiris", 11.3530, 76.7959, "Tamil Nadu"),
+    City("Gudalur", "Nilgiris", 11.5200, 76.4900, "Tamil Nadu"),
+    City("Kodaikanal", "Dindigul", 10.2381, 77.4892, "Tamil Nadu"),
+    City("Hosur", "Krishnagiri", 12.7409, 77.8253, "Tamil Nadu"),
+    City("Chennai", "Chennai", 13.0827, 80.2707, "Tamil Nadu"),
+    City("Mangaluru", "Dakshina Kannada", 12.9141, 74.8560, "Karnataka"),
+    City("Udupi", "Udupi", 13.3409, 74.7421, "Karnataka"),
+    City("Bengaluru", "Bengaluru", 12.9716, 77.5946, "Karnataka"),
+    City("Mysuru", "Mysuru", 12.2958, 76.6394, "Karnataka")
 )
 
 fun distanceMeters(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {

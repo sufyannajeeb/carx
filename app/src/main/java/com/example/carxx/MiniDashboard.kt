@@ -1,7 +1,6 @@
 package com.example.carxx
 
 import android.content.Context
-import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -22,12 +21,13 @@ import kotlin.math.roundToInt
 const val PREF_MINI_DASHBOARD = "mini_dashboard"
 
 /**
- * Small always-on-top dashboard shown over other apps (for example a map or
- * music player). It shows the current place, speed, driving time, trip distance
- * and average speed.
+ * Header-style always-on-top mini dashboard shown over other apps (for example a
+ * map or the home screen). It stretches left to right across the top like a slim
+ * status bar and shows the current place, speed, driving time, distance and
+ * average speed.
  *
  * The overlay is only visible while another app is in front — it steps aside for
- * the carx dashboard and for the welcome video. Drag it anywhere; tap × to hide.
+ * the carx dashboard and for the welcome video. Drag it vertically; tap × to hide.
  */
 class MiniDashboard(context: Context) {
 
@@ -50,9 +50,7 @@ class MiniDashboard(context: Context) {
     private var avgText: TextView? = null
     private var gpsText: TextView? = null
 
-    private var dragStartX = 0
     private var dragStartY = 0
-    private var dragRawX = 0f
     private var dragRawY = 0f
     private var dragging = false
 
@@ -83,15 +81,13 @@ class MiniDashboard(context: Context) {
         removeView()
     }
 
-    /** Puts the card back in its default top-right corner. */
+    /** Puts the strip back to the top of the screen. */
     fun resetPosition() {
-        sp.edit().remove("mini_x").remove("mini_y").apply()
+        sp.edit().remove("mini_y").apply()
         val view = root ?: return
         val params = lp ?: return
-        val width = view.width.takeIf { it > 0 } ?: dp(292)
-        params.x = (ctx.resources.displayMetrics.widthPixels - width - dp(16)).coerceAtLeast(0)
-        params.y = dp(64)
-        clamp(params, width)
+        params.y = 0
+        clamp(params)
         try { wm.updateViewLayout(view, params) } catch (_: Exception) { }
     }
 
@@ -100,7 +96,7 @@ class MiniDashboard(context: Context) {
             removeView()
             return
         }
-        // The mini card is for other apps. Hide it while carx itself (or the
+        // The mini strip is for other apps/home. Hide it while carx itself (or the
         // welcome video, or the full-screen city welcome) owns the screen.
         val wanted = !DriveState.dashboardVisible &&
                 !DriveState.welcomeVisible &&
@@ -121,39 +117,39 @@ class MiniDashboard(context: Context) {
             }
             return
         }
-        val card = build()
+        val strip = build()
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
             @Suppress("DEPRECATION")
-            WindowManager.LayoutParams.TYPE_SYSTEM_ALERT
+            WindowManager.LayoutParams.TYPE_PHONE
         }
-        val width = dp(292)
-        val screenW = ctx.resources.displayMetrics.widthPixels
         val params = WindowManager.LayoutParams(
-            width,
+            WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = sp.getInt("mini_x", (screenW - width - dp(16)).coerceAtLeast(0))
-            y = sp.getInt("mini_y", dp(64))
+            x = 0
+            y = sp.getInt("mini_y", 0)
         }
-        clamp(params, width)
+        clamp(params)
         try {
-            wm.addView(card, params)
+            wm.addView(strip, params)
         } catch (e: Exception) {
             logEvent(ctx, "MINI error: ${e.javaClass.simpleName}")
             return
         }
-        root = card
+        root = strip
         lp = params
         updateContent()
-        card.alpha = 0f
-        card.animate().alpha(1f).setDuration(220).start()
+        strip.alpha = 0f
+        strip.animate().alpha(1f).setDuration(220).start()
         logEvent(ctx, "MINI shown")
     }
 
@@ -164,156 +160,136 @@ class MiniDashboard(context: Context) {
         try { wm.removeView(view) } catch (_: Exception) { }
     }
 
-    private fun clamp(params: WindowManager.LayoutParams, width: Int) {
-        val screenW = ctx.resources.displayMetrics.widthPixels
+    private fun clamp(params: WindowManager.LayoutParams) {
         val screenH = ctx.resources.displayMetrics.heightPixels
-        val maxX = (screenW - width).coerceAtLeast(0)
-        params.x = params.x.coerceIn(0, maxX)
-        params.y = params.y.coerceIn(0, (screenH - dp(60)).coerceAtLeast(0))
+        params.x = 0
+        params.y = params.y.coerceIn(0, (screenH - dp(48)).coerceAtLeast(0))
     }
 
     private fun dp(v: Int) = (v * ctx.resources.displayMetrics.density).toInt()
 
     private fun build(): LinearLayout {
-        val card = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(11), dp(14), dp(12))
+        val theme = activeTheme()
+        val strip = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(12), dp(14), dp(12))
             background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(0xF00B1B28.toInt(), 0xF00F2433.toInt())
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(
+                    alphaColor(theme.bgTop, 0xF0),
+                    alphaColor(theme.bgMid, 0xF0),
+                    alphaColor(theme.bgTop, 0xF0)
+                )
             ).apply {
-                cornerRadius = dp(18).toFloat()
-                setStroke(dp(1), 0x556FE9D2)
+                setStroke(dp(1), alphaColor(theme.accent, 0x55))
             }
         }
 
-        // ---- header: drag handle, live tag, close ----
-        val header = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        header.addView(TextView(ctx).apply {
-            text = "⋮⋮"
-            setTextColor(0xFF566B80.toInt())
-            textSize = 12f
-            setPadding(0, 0, dp(8), 0)
-        })
-        val live = TextView(ctx).apply {
-            text = "CARX  LIVE"
-            setTextColor(0xFF35E0C4.toInt())
-            textSize = 9f
-            letterSpacing = 0.16f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        }
-        header.addView(live, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        header.addView(TextView(ctx).apply {
+        // Close
+        strip.addView(TextView(ctx).apply {
             text = "×"
-            setTextColor(0xFF8FA6BF.toInt())
+            setTextColor(theme.muted)
             textSize = 20f
             gravity = Gravity.CENTER
-            setPadding(dp(8), 0, dp(2), dp(2))
+            setPadding(dp(4), 0, dp(10), 0)
             setOnClickListener {
                 Prefs.sp(ctx).edit().putBoolean(PREF_MINI_DASHBOARD, false).apply()
                 logEvent(ctx, "MINI hidden by user")
                 hide()
             }
         })
-        card.addView(header)
 
-        // ---- speed + unit ----
-        val speedRow = LinearLayout(ctx).apply {
+        // Speed block
+        val speedBlock = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM
-            setPadding(0, dp(3), 0, 0)
         }
         speedText = TextView(ctx).apply {
             text = "0"
-            setTextColor(Color.WHITE)
-            textSize = 40f
+            setTextColor(theme.text)
+            textSize = 34f
+            includeFontPadding = false
             typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
         }
-        speedRow.addView(speedText)
+        speedBlock.addView(speedText)
         unitText = TextView(ctx).apply {
             text = "km/h"
-            setTextColor(0xFF8FA6BF.toInt())
-            textSize = 12f
-            setPadding(dp(6), 0, 0, dp(6))
+            setTextColor(theme.muted)
+            textSize = 13f
+            setPadding(dp(4), 0, 0, dp(4))
         }
-        speedRow.addView(unitText)
-        card.addView(speedRow)
+        speedBlock.addView(unitText)
+        strip.addView(speedBlock, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginEnd = dp(12) })
 
-        // ---- current place ----
+        // Place + context (takes remaining space)
+        val placeCol = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+        }
         placeText = TextView(ctx).apply {
             text = "SEARCHING…"
-            setTextColor(0xFF6FE9D2.toInt())
-            textSize = 17f
+            setTextColor(theme.accent)
+            textSize = 18f
             letterSpacing = 0.02f
             typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
-            setPadding(0, dp(1), 0, 0)
         }
-        card.addView(placeText)
-
+        placeCol.addView(placeText)
         contextText = TextView(ctx).apply {
             text = "Detecting place from GPS"
-            setTextColor(0xFF8FA6BF.toInt())
-            textSize = 10f
+            setTextColor(theme.muted)
+            textSize = 12f
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
-            setPadding(0, dp(1), 0, 0)
         }
-        card.addView(contextText)
+        placeCol.addView(contextText)
+        strip.addView(placeCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(10)
+        })
 
-        // ---- time / distance / average ----
-        val stats = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(10), 0, 0)
-        }
-        timeText = miniStat(stats, "TIME", "0:00")
-        distText = miniStat(stats, "DISTANCE", "0.0 km")
-        avgText = miniStat(stats, "AVERAGE", "0 km/h")
-        card.addView(stats)
+        // Stats in a row
+        timeText = headerStat(strip, "TIME", "0:00")
+        distText = headerStat(strip, "DIST", "0.0 km")
+        avgText = headerStat(strip, "AVG", "0 km/h")
 
-        // ---- GPS / home footer ----
+        // GPS/status
         gpsText = TextView(ctx).apply {
-            text = "Waiting for GPS fix"
-            setTextColor(0xFF566B80.toInt())
-            textSize = 9f
-            setPadding(0, dp(8), 0, 0)
+            text = "GPS…"
+            setTextColor(theme.muted)
+            textSize = 12f
+            maxLines = 1
+            setPadding(dp(8), 0, 0, 0)
         }
-        card.addView(gpsText)
+        strip.addView(gpsText, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
 
-        // Drag from anywhere on the card (the × keeps its own click).
-        card.setOnTouchListener { view, event ->
+        // Drag vertically anywhere on the strip (× keeps its own click).
+        strip.setOnTouchListener { view, event ->
             val params = lp ?: return@setOnTouchListener false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    dragStartX = params.x
                     dragStartY = params.y
-                    dragRawX = event.rawX
                     dragRawY = event.rawY
                     dragging = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - dragRawX).toInt()
                     val dy = (event.rawY - dragRawY).toInt()
-                    if (kotlin.math.abs(dx) > dp(3) || kotlin.math.abs(dy) > dp(3)) dragging = true
+                    if (kotlin.math.abs(dy) > dp(3)) dragging = true
                     if (dragging) {
-                        params.x = dragStartX + dx
                         params.y = dragStartY + dy
-                        clamp(params, view.width.takeIf { it > 0 } ?: dp(292))
+                        clamp(params)
                         try { wm.updateViewLayout(view, params) } catch (_: Exception) { }
                     }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (dragging) {
-                        Prefs.sp(ctx).edit()
-                            .putInt("mini_x", params.x)
-                            .putInt("mini_y", params.y)
-                            .apply()
+                        sp.edit().putInt("mini_y", params.y).apply()
                     }
                     dragging = false
                     true
@@ -321,29 +297,34 @@ class MiniDashboard(context: Context) {
                 else -> false
             }
         }
-        return card
+        return strip
     }
 
-    private fun miniStat(parent: LinearLayout, label: String, initial: String): TextView {
+    private fun headerStat(parent: LinearLayout, label: String, initial: String): TextView {
+        val theme = activeTheme()
         val column = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(8), 0, dp(8), 0)
         }
         column.addView(TextView(ctx).apply {
             text = label
-            setTextColor(0xFF566B80.toInt())
-            textSize = 8f
+            setTextColor(theme.muted)
+            textSize = 10f
             letterSpacing = 0.12f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         })
         val value = TextView(ctx).apply {
             text = initial
-            setTextColor(0xFFE8F6F4.toInt())
+            setTextColor(theme.text)
             textSize = 15f
             typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
             setPadding(0, dp(1), 0, 0)
         }
         column.addView(value)
-        parent.addView(column, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        parent.addView(column, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
         return value
     }
 
@@ -357,13 +338,16 @@ class MiniDashboard(context: Context) {
         contextText?.text = buildString {
             val city = DriveState.currentCity
             val place = DriveState.currentPlace
+            val district = DriveState.currentDistrict ?: city?.district
+            val state = DriveState.currentState
             when {
                 city == null && place == null -> append("Detecting place from GPS")
                 city == null -> append("Offline GPS • local area")
                 place != null && !place.name.equals(city.name, ignoreCase = true) ->
-                    append("Near ${city.name} • ${city.district} district")
-                else -> append("${city.district} district")
+                    append("Near ${city.name} • ${district ?: "local area"}")
+                else -> append("${district ?: "Local"} district")
             }
+            if (!state.isNullOrBlank()) append(" • $state")
             if (DriveState.homeDistanceM >= 0) {
                 append(" • home ")
                 append(formatKm(DriveState.homeDistanceM / 1000.0))
@@ -375,10 +359,10 @@ class MiniDashboard(context: Context) {
         avgText?.text = String.format(Locale.US, "%.0f km/h", DriveState.avgKmh)
 
         gpsText?.text = when {
-            !DriveState.hasFix -> "Waiting for GPS fix"
+            !DriveState.hasFix -> "GPS…"
             DriveState.accuracyM > 0f ->
-                "GPS fixed • ±${DriveState.accuracyM.roundToInt()} m"
-            else -> "GPS fixed"
+                "GPS ±${DriveState.accuracyM.roundToInt()}m"
+            else -> "GPS ok"
         }
     }
 }

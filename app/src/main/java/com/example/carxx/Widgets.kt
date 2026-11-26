@@ -14,13 +14,6 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-private val TEAL = 0xFF35E0C4.toInt()
-private val BLUE = 0xFF3B82F6.toInt()
-private val DEEP = 0xFF16283C.toInt()
-private val TRACK = 0xFF1B2C40.toInt()
-private val TEXT_MAIN = 0xFFE8F6F4.toInt()
-private val TEXT_MUTED = 0xFF8FA6BF.toInt()
-
 // ---------- Circular GPS speedometer ----------
 class SpeedGaugeView(context: Context, attrs: AttributeSet? = null) : View(context, attrs) {
 
@@ -38,7 +31,6 @@ class SpeedGaugeView(context: Context, attrs: AttributeSet? = null) : View(conte
         style = Paint.Style.STROKE
         strokeWidth = 12f * d
         strokeCap = Paint.Cap.ROUND
-        color = TRACK
     }
     private val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -46,27 +38,33 @@ class SpeedGaugeView(context: Context, attrs: AttributeSet? = null) : View(conte
         strokeCap = Paint.Cap.ROUND
     }
     private val numberPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = TEXT_MAIN
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
     }
     private val unitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = TEXT_MUTED
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
     private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 2f * d
-        color = 0xFF2E4A5E.toInt()
     }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = TEXT_MUTED
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
 
+    private fun applyTheme() {
+        val t = activeTheme()
+        trackPaint.color = t.input
+        numberPaint.color = t.text
+        unitPaint.color = t.muted
+        tickPaint.color = t.inputStroke
+        labelPaint.color = t.muted
+    }
+
     override fun onDraw(canvas: Canvas) {
+        applyTheme()
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
@@ -94,9 +92,10 @@ class SpeedGaugeView(context: Context, attrs: AttributeSet? = null) : View(conte
 
         val fraction = (speedKmh / maxSpeed).coerceIn(0f, 1f)
         if (fraction > 0.002f) {
+            val t = activeTheme()
             valuePaint.shader = SweepGradient(
                 cx, cy,
-                intArrayOf(TEAL, BLUE, 0xFFFF8A8A.toInt()),
+                intArrayOf(t.accent, t.accent2, 0xFFFF8A8A.toInt()),
                 floatArrayOf(0f, 0.6f, 1f)
             )
             canvas.drawArc(arc, 135f, 270f * fraction, false, valuePaint)
@@ -126,49 +125,54 @@ class CompassView(context: Context, attrs: AttributeSet? = null) : View(context,
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 2f * d
-        color = 0xFF2A4058.toInt()
     }
     private val innerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 8f * d
-        color = DEEP
     }
     private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 1.5f * d
-        color = 0xFF3A5570.toInt()
     }
     private val majorTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 2.5f * d
-        color = 0xFF6FE9D2.toInt()
     }
     private val cardinalPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = TEXT_MAIN
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
     private val northPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = TEAL
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
     }
     private val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = TEXT_MAIN
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
     }
     private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = TEXT_MUTED
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
     private val markerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = TEAL
+    }
+
+    private fun applyTheme() {
+        val t = activeTheme()
+        ringPaint.color = t.cardStroke
+        innerPaint.color = t.cardTop
+        tickPaint.color = t.inputStroke
+        majorTickPaint.color = t.accent
+        cardinalPaint.color = t.text
+        northPaint.color = t.accent
+        valuePaint.color = t.text
+        subPaint.color = t.muted
+        markerPaint.color = t.accent
     }
 
     override fun onDraw(canvas: Canvas) {
+        applyTheme()
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
