@@ -75,7 +75,8 @@ val APP_THEMES = listOf(
     AppTheme("amber", "Amber", 0xFF171005.toInt(), 0xFF241806.toInt(), 0xFF0E0A04.toInt(), 0xFF2E2210.toInt(), 0xFF20180C.toInt(), 0xFF4A3820.toInt(), 0xFFFFC66D.toInt(), 0xFFF97316.toInt(), 0xFFFFF5E6.toInt(), 0xFFC8A97A.toInt(), 0xFF1C140A.toInt(), 0xFF4A3820.toInt()),
     AppTheme("purple", "Purple", 0xFF100A1A.toInt(), 0xFF1A1028.toInt(), 0xFF0A0612.toInt(), 0xFF24183A.toInt(), 0xFF1A122B.toInt(), 0xFF3D2A5C.toInt(), 0xFFC084FC.toInt(), 0xFF6366F1.toInt(), 0xFFF4ECFF.toInt(), 0xFFB39DCC.toInt(), 0xFF160F22.toInt(), 0xFF3D2A5C.toInt()),
     AppTheme("green", "Emerald", 0xFF06140E.toInt(), 0xFF0A2017.toInt(), 0xFF040D0A.toInt(), 0xFF112C22.toInt(), 0xFF0C2019.toInt(), 0xFF245040.toInt(), 0xFF34D399.toInt(), 0xFF22C55E.toInt(), 0xFFE9FFF6.toInt(), 0xFF8FC7AE.toInt(), 0xFF091912.toInt(), 0xFF245040.toInt()),
-    AppTheme("rose", "Rose", 0xFF1A0A10.toInt(), 0xFF281017.toInt(), 0xFF12070B.toInt(), 0xFF331824.toInt(), 0xFF26121B.toInt(), 0xFF5C2A40.toInt(), 0xFFFB7185.toInt(), 0xFFF43F5E.toInt(), 0xFFFFF0F4.toInt(), 0xFFD0A0AE.toInt(), 0xFF1E0E16.toInt(), 0xFF5C2A40.toInt())
+    AppTheme("rose", "Rose", 0xFF1A0A10.toInt(), 0xFF281017.toInt(), 0xFF12070B.toInt(), 0xFF331824.toInt(), 0xFF26121B.toInt(), 0xFF5C2A40.toInt(), 0xFFFB7185.toInt(), 0xFFF43F5E.toInt(), 0xFFFFF0F4.toInt(), 0xFFD0A0AE.toInt(), 0xFF1E0E16.toInt(), 0xFF5C2A40.toInt()),
+    AppTheme("mono", "Black & Grey", 0xFF000000.toInt(), 0xFF0A0A0A.toInt(), 0xFF000000.toInt(), 0xFF161616.toInt(), 0xFF0D0D0D.toInt(), 0xFF3A3A3A.toInt(), 0xFFC8C8C8.toInt(), 0xFF8A8A8A.toInt(), 0xFFF2F2F2.toInt(), 0xFF9E9E9E.toInt(), 0xFF121212.toInt(), 0xFF3A3A3A.toInt())
 )
 
 private var currentTheme: AppTheme = APP_THEMES[0]
@@ -154,8 +155,8 @@ class MainActivity : Activity() {
     /** Set when the video was just launched so returning from it does not replay. */
     private var skipVideoOnNextResume = false
 
-    /** Which place's clip the video picker is currently choosing for (null = main). */
-    private var videoTarget: String? = null
+    /** Unregisters the Android 16 predictive-Back callback when the activity dies. */
+    private var unregisterBack: (() -> Unit)? = null
 
     private val ui = Handler(Looper.getMainLooper())
     private var gauge: SpeedGaugeView? = null
@@ -176,6 +177,7 @@ class MainActivity : Activity() {
     private var homeStatusValue: TextView? = null
     private var dashCityValue: TextView? = null
     private var dashDistrictValue: TextView? = null
+    private var clockValue: TextView? = null
     private var tripWindowValue: TextView? = null
     private var majorCityValue: TextView? = null
 
@@ -221,6 +223,9 @@ class MainActivity : Activity() {
     private fun updateLiveViews() {
         gauge?.speedKmh = DriveState.speedKmh
         compass?.azimuth = azimuthDeg
+        clockValue?.setIfChanged(
+            SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        )
 
         altitudeValue?.setIfChanged(
             if (DriveState.hasFix) String.format(Locale.US, "%.0f", DriveState.altitudeM) else "—"
@@ -336,6 +341,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        unregisterBack = registerCarxBack { handleBack() }
         applyAppTheme(this)
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
@@ -412,11 +418,8 @@ class MainActivity : Activity() {
         super.onResume()
         if (!::content.isInitialized) return
         DriveState.dashboardVisible = true
-        // Returning from an airport/tourist-spot clip is not an app open.
-        if (DriveState.suppressWelcomeOnce) {
-            DriveState.suppressWelcomeOnce = false
-            skipVideoOnNextResume = true
-        }
+        // The driver has come back, so auto-opening is allowed again.
+        DriveState.userLeftApp = false
         // Play the welcome video whenever the app comes to the foreground. The
         // saved repeat interval decides whether it is actually due, and the skip
         // flag stops the return from the video itself from starting it again.
@@ -427,7 +430,8 @@ class MainActivity : Activity() {
         }
         foregroundEntry = false
         select(selected)
-        startServiceSafely()
+        // Opening the app clears a one-time × dismissal of the mini dashboard.
+        startServiceSafely(Intent(this, TripService::class.java).putExtra("mini_reopen", true))
         registerSensors()
         ui.removeCallbacks(ticker)
         ui.post(ticker)
@@ -448,6 +452,11 @@ class MainActivity : Activity() {
         ui.removeCallbacks(ticker)
         try { sensorManager.unregisterListener(sensorListener) } catch (_: Exception) { }
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        unregisterBack?.invoke()
+        super.onDestroy()
     }
 
     private fun registerSensors() {
@@ -600,6 +609,7 @@ class MainActivity : Activity() {
         homeStatusValue = null
         dashCityValue = null
         dashDistrictValue = null
+        clockValue = null
         tripWindowValue = null
         majorCityValue = null
         litresInput = null
@@ -638,7 +648,7 @@ class MainActivity : Activity() {
         select(index)
     }
 
-    override fun onBackPressed() {
+    private fun handleBack() {
         if (pageHistory.size > 1) {
             pageHistory.removeAt(pageHistory.lastIndex)
             val previous = pageHistory.last()
@@ -646,8 +656,23 @@ class MainActivity : Activity() {
             select(previous)
             return
         }
-        // Already on the dashboard: let Android leave the app normally.
-        super.onBackPressed()
+        // Already on the dashboard: really leave and stop auto-reopening.
+        logEvent(this, "BACK -> exit")
+        DriveState.userLeftApp = true
+        finishAffinity()
+    }
+
+    /** Older Android versions still deliver Back through this method. */
+    override fun onBackPressed() {
+        @Suppress("DEPRECATION")
+        handleBack()
+    }
+
+    /** HOME / recents: the driver wants out, so boot and wake retries must not reopen. */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        logEvent(this, "HOME -> leave")
+        DriveState.userLeftApp = true
     }
 
     // ---------- Page helpers ----------
@@ -837,7 +862,7 @@ class MainActivity : Activity() {
     private fun toast(text: String) =
         Toast.makeText(this, text, Toast.LENGTH_LONG).show()
 
-    private fun formatDuration(seconds: Long): String = formatClock(seconds)
+    private fun formatDuration(seconds: Long): String = formatTripDuration(seconds)
 
     private fun statTile(
         parent: LinearLayout,
@@ -850,6 +875,7 @@ class MainActivity : Activity() {
         val pad = if (compact) 11 else 18
         val tile = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(pad), dp(if (compact) 8 else 14), dp(pad), dp(if (compact) 8 else 14))
             background = rounded(C_INPUT, 16, C_INPUT_STROKE)
         }
@@ -884,7 +910,7 @@ class MainActivity : Activity() {
         }
         tile.addView(valueRow)
 
-        parent.addView(tile, LinearLayout.LayoutParams(0, WRAP_CONTENT, weight).apply {
+        parent.addView(tile, LinearLayout.LayoutParams(0, MATCH_PARENT, weight).apply {
             marginEnd = dp(if (compact) 7 else 12)
         })
         return value
@@ -907,6 +933,9 @@ class MainActivity : Activity() {
 
         // ---- current place ----
         val here = card("YOU ARE HERE", null, padH = 18, padV = 12)
+        val placeBlock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
         dashCityValue = TextView(this).apply {
             text = "SEARCHING…"
             setTextColor(C_TEXT)
@@ -921,7 +950,7 @@ class MainActivity : Activity() {
                 )
             }
         }
-        here.addView(dashCityValue)
+        placeBlock.addView(dashCityValue)
         dashDistrictValue = TextView(this).apply {
             text = "Detecting place offline from GPS"
             setTextColor(C_TEAL)
@@ -931,7 +960,41 @@ class MainActivity : Activity() {
             ellipsize = android.text.TextUtils.TruncateAt.END
             setPadding(0, dp(1), 0, 0)
         }
-        here.addView(dashDistrictValue)
+        placeBlock.addView(dashDistrictValue)
+
+        // Live digital clock, sitting to the right of the place name.
+        val clockBlock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+        }
+        clockBlock.addView(TextView(this).apply {
+            text = "LOCAL TIME"
+            gravity = Gravity.END
+            setTextColor(C_MUTED)
+            textSize = 9f
+            letterSpacing = 0.14f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        clockValue = TextView(this).apply {
+            text = "00:00:00"
+            gravity = Gravity.END
+            setTextColor(C_TEAL)
+            textSize = if (shortScreen) 20f else 26f
+            letterSpacing = 0.04f
+            typeface = Typeface.MONOSPACE
+            setPadding(0, dp(1), 0, 0)
+        }
+        clockBlock.addView(clockValue)
+
+        val hereRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        hereRow.addView(placeBlock, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        hereRow.addView(clockBlock, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            marginStart = dp(12)
+        })
+        here.addView(hereRow)
 
         // ---- gauges fill whatever height is left ----
         val live = card("SMART DRIVING", null, padH = 12, padV = 9)
@@ -970,11 +1033,12 @@ class MainActivity : Activity() {
         val stats = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-        altitudeValue = statTile(stats, "ALTITUDE", "—", "m", 0.9f, compact = true)
-        distanceValue = statTile(stats, "DISTANCE", "0.0", "km", 1f, compact = true)
-        durationValue = statTile(stats, "DRIVING TIME", "0:00", "", 1.15f, compact = true)
-        avgValue = statTile(stats, "AVERAGE", "0", "km/h", 1f, compact = true)
-        root.addView(stats, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+        altitudeValue = statTile(stats, "ALTITUDE", "—", "m", 0.9f)
+        distanceValue = statTile(stats, "DISTANCE", "0.0", "km", 1f)
+        durationValue = statTile(stats, "DRIVING TIME", "0 min", "", 1.15f)
+        avgValue = statTile(stats, "AVERAGE", "0", "km/h", 1f)
+        val statsHeight = if (shortScreen) dp(96) else dp(110)
+        root.addView(stats, LinearLayout.LayoutParams(MATCH_PARENT, statsHeight).apply {
             topMargin = dp(8)
         })
 
@@ -1447,104 +1511,7 @@ class MainActivity : Activity() {
                 toast("Timer reset — the next time carx opens the video will play")
             }
             addCard(list, video)
-            addCard(list, placeVideosCard(sp))
         }
-    }
-
-    /** Per-place clips for airports and tourist spots, stored inside the app. */
-    private fun placeVideosCard(sp: SharedPreferences): LinearLayout {
-        val card = card(
-            "AIRPORT & TOURIST ARRIVALS",
-            "A welcome banner fires at each place. Assign a clip to play it after the banner."
-        )
-        card.addView(settingRow(
-            "Play arrival clips",
-            "Only places with an assigned clip show a video.",
-            toggle(sp.getBoolean("place_video_enabled", true)) { on ->
-                sp.edit().putBoolean("place_video_enabled", on).apply()
-            }
-        ))
-        card.addView(divider())
-        card.addView(label("CHOOSE A PLACE"))
-
-        var chosen = 0
-        val adapter = object : ArrayAdapter<String>(
-            this,
-            android.R.layout.simple_spinner_item,
-            LANDMARKS.map { it.label }
-        ) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val tv = super.getView(position, convertView, parent) as TextView
-                tv.setTextColor(C_TEXT)
-                tv.textSize = 14f
-                tv.setPadding(dp(14), dp(10), dp(14), dp(10))
-                return tv
-            }
-
-            override fun getDropDownView(
-                position: Int,
-                convertView: View?,
-                parent: ViewGroup
-            ): View {
-                val tv = super.getDropDownView(position, convertView, parent) as TextView
-                tv.setTextColor(C_TEXT)
-                tv.textSize = 14f
-                tv.setPadding(dp(18), dp(12), dp(18), dp(12))
-                return tv
-            }
-        }
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        val spinner = Spinner(this).apply {
-            this.adapter = adapter
-            background = rounded(C_INPUT, 14, C_INPUT_STROKE)
-            setPopupBackgroundDrawable(rounded(C_INPUT, 14, C_INPUT_STROKE))
-        }
-        card.addView(spinner, LinearLayout.LayoutParams(MATCH_PARENT, dp(52)).apply {
-            topMargin = dp(6)
-        })
-
-        val status = TextView(this).apply {
-            textSize = 12f
-            setPadding(0, dp(10), 0, dp(2))
-            typeface = Typeface.MONOSPACE
-        }
-        fun updateStatus() {
-            val id = LANDMARKS[chosen].id
-            val stored = sp.getString(videoPrefKey(id), null)
-            status.setTextColor(if (stored == null) C_DANGER else C_TEAL)
-            status.text = if (stored == null) {
-                "No clip assigned for ${LANDMARKS[chosen].label}"
-            } else {
-                (sp.getString(videoLabelPrefKey(id), null) ?: "Saved clip") +
-                        "\nStored inside carx — works offline"
-            }
-        }
-        updateStatus()
-        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
-                chosen = pos
-                updateStatus()
-            }
-
-            override fun onNothingSelected(p: AdapterView<*>?) { }
-        }
-        card.addView(status)
-        addButton(card, "Choose clip for selected place") {
-            pickVideo(LANDMARKS[chosen].id)
-        }
-        addButton(card, "Clear selected clip") {
-            val id = LANDMARKS[chosen].id
-            sp.edit()
-                .remove(videoPrefKey(id))
-                .remove(videoLabelPrefKey(id))
-                .apply()
-            filesDir.listFiles()?.forEach { f ->
-                if (f.isFile && f.name.startsWith(videoFilePrefix(id))) f.delete()
-            }
-            updateStatus()
-            toast("Clip removed for ${LANDMARKS[chosen].label}")
-        }
-        return card
     }
 
     private fun intervalSpinner(sp: SharedPreferences): Spinner {
@@ -1600,8 +1567,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun pickVideo(landmarkId: String? = null) {
-        videoTarget = landmarkId
+    private fun pickVideo() {
         startActivityForResult(
             Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
@@ -1632,25 +1598,19 @@ class MainActivity : Activity() {
             setup.addView(divider())
             setup.addView(settingRow(
                 "Display over other apps",
-                "Required for the full-screen town, district & home welcome and the mini dashboard.",
+                "Required for full-screen town, airport, tourist, district & home welcomes and the mini dashboard.",
                 statusPill(Settings.canDrawOverlays(this@MainActivity))
             ))
             addButton(setup, "Allow display over other apps") { openOverlaySettings() }
             addButton(setup, "Preview town welcome (1 km arrival)") {
-                if (!Settings.canDrawOverlays(this)) {
-                    toast("Allow “Display over other apps” first")
-                    openOverlaySettings()
-                } else {
+                previewBanner {
                     val city = DriveState.currentCity
                         ?: CITIES.first { it.name == HOMETOWN }
                     PlaceBanner(this).showTown(city)
                 }
             }
             addButton(setup, "Preview district welcome") {
-                if (!Settings.canDrawOverlays(this)) {
-                    toast("Allow “Display over other apps” first")
-                    openOverlaySettings()
-                } else {
+                previewBanner {
                     val city = DriveState.currentCity
                         ?: CITIES.first { it.name == HOMETOWN }
                     PlaceBanner(this).showDistrict(city.district)
@@ -1666,6 +1626,25 @@ class MainActivity : Activity() {
             addButton(setup, "Disable battery optimization") { requestIgnoreBattery() }
 
             addCard(list, setup)
+
+            val bannerPreview = card(
+                "HOME BANNER PREVIEW",
+                "Preview the home banners by hand. Every banner stays for 10 seconds; " +
+                        "double-tap it to open carx."
+            )
+            val currentStyle = HomeBannerCycle.next(this)
+            val latestStyle = HomeBannerCycle.latest(this)
+            bannerPreview.addView(infoText(
+                "Current = next arrival banner: ${currentStyle.name}. " +
+                        "Latest = last arrival banner: ${latestStyle.name}."
+            ))
+            addButton(bannerPreview, "Preview current banner (${currentStyle.name})", primary = true) {
+                previewBanner { PlaceBanner(this).previewCurrentHome() }
+            }
+            addButton(bannerPreview, "Preview latest banner (${latestStyle.name})") {
+                previewBanner { PlaceBanner(this).previewLatestHome() }
+            }
+            addCard(list, bannerPreview)
 
             val themeCard = card(
                 "PAGE THEME",
@@ -1715,11 +1694,12 @@ class MainActivity : Activity() {
             val miniCard = card(
                 "MINI DASHBOARD",
                 "A slim header strip across the top of the home screen or other apps — speed, place, " +
-                        "driving time, distance and average speed. Drag it up or down, tap × to hide."
+                        "DRIVING TIME, distance and average speed. Drag it up or down, double-tap to " +
+                        "open carx, or tap × to hide it once. It comes back the next time carx opens."
             )
             miniCard.addView(settingRow(
                 "Show over other apps",
-                "Stays visible as a header strip while another app or the home screen is in front. It hides when carx opens.",
+                "Stays visible as a header strip while another app or the home screen is in front. It hides when carx opens; × hides it only until carx opens again.",
                 toggle(Prefs.sp(this).getBoolean(PREF_MINI_DASHBOARD, false)) { on ->
                     Prefs.sp(this).edit().putBoolean(PREF_MINI_DASHBOARD, on).apply()
                     if (on && !Settings.canDrawOverlays(this)) {
@@ -1768,7 +1748,7 @@ class MainActivity : Activity() {
             boot.addView(divider())
             boot.addView(settingRow(
                 "Use carx as the home screen",
-                "Most reliable auto-start: Android treats carx as its launcher.",
+                "Reliable auto-start, but Home will always return here. Turn off to leave with Home.",
                 toggle(homeAliasEnabled()) { on -> setHomeAlias(on) }
             ))
             if (!Settings.canDrawOverlays(this)) {
@@ -1818,6 +1798,16 @@ class MainActivity : Activity() {
             ))
             addCard(list, boot)
         }
+    }
+
+    /** Shared guard for every manual banner preview button. */
+    private fun previewBanner(show: () -> Boolean) {
+        if (!Settings.canDrawOverlays(this)) {
+            toast("Allow “Display over other apps” first")
+            openOverlaySettings()
+            return
+        }
+        if (!show()) toast("Could not show the banner")
     }
 
     // ---------- Page 5: log ----------
@@ -1996,9 +1986,7 @@ class MainActivity : Activity() {
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
             } catch (_: Exception) { }
-            val target = videoTarget
-            videoTarget = null
-            importVideo(uri, target)
+            importVideo(uri)
         }
     }
 
@@ -2008,15 +1996,11 @@ class MainActivity : Activity() {
      * that is the most common reason the startup video "does not play" on a real
      * head unit. The private copy always plays.
      */
-    private fun importVideo(uri: Uri, landmarkId: String? = null) {
+    private fun importVideo(uri: Uri) {
         toast("Saving video…")
         val name = queryDisplayName(uri)
-        val place = landmarkId?.let { id ->
-            LANDMARKS.firstOrNull { it.id == id }?.label ?: id
-        }
         Thread {
-            val prefix = videoFilePrefix(landmarkId)
-            val dest = File(filesDir, prefix + extensionOf(name))
+            val dest = File(filesDir, "welcome_video" + extensionOf(name))
             val ok = try {
                 contentResolver.openInputStream(uri)?.use { input ->
                     dest.outputStream().use { output -> input.copyTo(output) }
@@ -2029,23 +2013,23 @@ class MainActivity : Activity() {
                 val sp = Prefs.sp(this)
                 if (ok) {
                     filesDir.listFiles()?.forEach { f ->
-                        if (f.isFile && f.name.startsWith(prefix) && f != dest) {
+                        if (f.isFile && f.name.startsWith("welcome_video") && f != dest) {
                             f.delete()
                         }
                     }
                     sp.edit()
-                        .putString(videoPrefKey(landmarkId), Uri.fromFile(dest).toString())
-                        .putString(videoLabelPrefKey(landmarkId), name ?: dest.name)
+                        .putString("video_uri", Uri.fromFile(dest).toString())
+                        .putString("video_label", name ?: dest.name)
                         .apply()
-                    logEvent(this, "VIDEO saved for ${place ?: "startup"} (${dest.length() / 1024} KB)")
-                    toast("Video saved for ${place ?: "startup"} — stored offline")
+                    logEvent(this, "VIDEO saved (${dest.length() / 1024} KB)")
+                    toast("Video saved — it will play at startup")
                 } else {
                     // Keep the document URI rather than losing the driver's choice.
                     sp.edit()
-                        .putString(videoPrefKey(landmarkId), uri.toString())
-                        .putString(videoLabelPrefKey(landmarkId), name)
+                        .putString("video_uri", uri.toString())
+                        .putString("video_label", name)
                         .apply()
-                    toast("Could not copy the clip — using the picked file")
+                    toast("Could not copy the video — using the picked file")
                 }
                 select(3)
             }

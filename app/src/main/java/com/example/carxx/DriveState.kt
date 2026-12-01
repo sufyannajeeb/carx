@@ -34,8 +34,11 @@ object DriveState {
     /** True while the full-screen welcome video owns the screen. */
     @Volatile var welcomeVisible = false
 
-    /** Set by a place clip so the main startup video does not replay on return. */
-    @Volatile var suppressWelcomeOnce = false
+    /**
+     * Set when the driver presses Back or HOME. While true, boot/wake retries
+     * must not pull the dashboard back to the front.
+     */
+    @Volatile var userLeftApp = false
 
     /** True while the full-screen city splash is drawn over other apps. */
     @Volatile var citySplashVisible = false

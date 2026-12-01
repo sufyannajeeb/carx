@@ -7,6 +7,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
@@ -20,6 +21,9 @@ import kotlin.math.roundToInt
 /** Shared preference key for the floating mini dashboard switch. */
 const val PREF_MINI_DASHBOARD = "mini_dashboard"
 
+/** Runtime-only: × hides the strip until carx is opened again, without changing the setting. */
+private const val PREF_MINI_DISMISSED = "mini_dismissed_until_app_open"
+
 /**
  * Header-style always-on-top mini dashboard shown over other apps (for example a
  * map or the home screen). It stretches left to right across the top like a slim
@@ -27,7 +31,9 @@ const val PREF_MINI_DASHBOARD = "mini_dashboard"
  * average speed.
  *
  * The overlay is only visible while another app is in front — it steps aside for
- * the carx dashboard and for the welcome video. Drag it vertically; tap × to hide.
+ * the carx dashboard and for the welcome video. Drag it vertically, double-tap to
+ * reopen carx, or tap × to hide it until carx is opened again. Tapping × never
+ * changes the "Show over other apps" setting.
  */
 class MiniDashboard(context: Context) {
 
@@ -35,6 +41,11 @@ class MiniDashboard(context: Context) {
     private val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val handler = Handler(Looper.getMainLooper())
     private val sp = Prefs.sp(ctx)
+
+    /** Survives a service restart but is cleared as soon as carx is opened again. */
+    private var dismissedUntilAppOpen: Boolean
+        get() = sp.getBoolean(PREF_MINI_DISMISSED, false)
+        set(value) { sp.edit().putBoolean(PREF_MINI_DISMISSED, value).apply() }
 
     private var root: LinearLayout? = null
     private var lp: WindowManager.LayoutParams? = null
@@ -53,6 +64,7 @@ class MiniDashboard(context: Context) {
     private var dragStartY = 0
     private var dragRawY = 0f
     private var dragging = false
+    private var lastTapAt = 0L
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -64,9 +76,11 @@ class MiniDashboard(context: Context) {
     }
 
     fun setEnabled(on: Boolean) {
-        enabled = on
+        // A × dismissal lasts until carx is opened again — service restarts and
+        // the 15-minute keep-alive must not bring the strip back in the meantime.
+        enabled = on && !dismissedUntilAppOpen
         handler.removeCallbacks(ticker)
-        if (!on) {
+        if (!enabled) {
             removeView()
             return
         }
@@ -79,6 +93,19 @@ class MiniDashboard(context: Context) {
         enabled = false
         handler.removeCallbacks(ticker)
         removeView()
+    }
+
+    /** Called by the × button: hide once, keeping the user's setting switched on. */
+    fun hideUntilAppOpen() {
+        dismissedUntilAppOpen = true
+        hide()
+    }
+
+    /** Called when carx opens: allow the strip to show again on the next apply. */
+    fun resumeAfterAppOpen() {
+        if (!dismissedUntilAppOpen) return
+        dismissedUntilAppOpen = false
+        logEvent(ctx, "MINI ready after app open")
     }
 
     /** Puts the strip back to the top of the screen. */
@@ -194,9 +221,8 @@ class MiniDashboard(context: Context) {
             gravity = Gravity.CENTER
             setPadding(dp(4), 0, dp(10), 0)
             setOnClickListener {
-                Prefs.sp(ctx).edit().putBoolean(PREF_MINI_DASHBOARD, false).apply()
-                logEvent(ctx, "MINI hidden by user")
-                hide()
+                logEvent(ctx, "MINI hidden until app opens")
+                hideUntilAppOpen()
             }
         })
 
@@ -251,7 +277,7 @@ class MiniDashboard(context: Context) {
         })
 
         // Stats in a row
-        timeText = headerStat(strip, "TIME", "0:00")
+        timeText = headerStat(strip, "DRIVING TIME", "0:00")
         distText = headerStat(strip, "DIST", "0.0 km")
         avgText = headerStat(strip, "AVG", "0 km/h")
 
@@ -281,6 +307,7 @@ class MiniDashboard(context: Context) {
                     val dy = (event.rawY - dragRawY).toInt()
                     if (kotlin.math.abs(dy) > dp(3)) dragging = true
                     if (dragging) {
+                        lastTapAt = 0L
                         params.y = dragStartY + dy
                         clamp(params)
                         try { wm.updateViewLayout(view, params) } catch (_: Exception) { }
@@ -290,6 +317,14 @@ class MiniDashboard(context: Context) {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (dragging) {
                         sp.edit().putInt("mini_y", params.y).apply()
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastTapAt <= 350L) {
+                            openCarxFromOverlay(ctx, "MINI double tap")
+                            lastTapAt = 0L
+                        } else {
+                            lastTapAt = now
+                        }
                     }
                     dragging = false
                     true
@@ -310,9 +345,10 @@ class MiniDashboard(context: Context) {
         column.addView(TextView(ctx).apply {
             text = label
             setTextColor(theme.muted)
-            textSize = 10f
-            letterSpacing = 0.12f
+            textSize = if (label.length > 6) 8.5f else 10f
+            letterSpacing = if (label.length > 6) 0.05f else 0.12f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            maxLines = 1
         })
         val value = TextView(ctx).apply {
             text = initial

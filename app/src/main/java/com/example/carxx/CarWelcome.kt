@@ -1,6 +1,9 @@
 package com.example.carxx
 
+import android.animation.Animator
+import android.animation.ArgbEvaluator
 import android.animation.ObjectAnimator
+import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
 import android.app.*
 import android.content.*
@@ -19,17 +22,25 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
+import android.util.TypedValue
 import android.os.SystemClock
 import android.provider.Settings
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.*
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -40,6 +51,21 @@ import kotlin.math.min
 // ---------- Settings storage ----------
 object Prefs {
     fun sp(c: Context): SharedPreferences = c.getSharedPreferences("car", Context.MODE_PRIVATE)
+}
+
+/**
+ * Android 16 (targetSdk 36) uses predictive Back and no longer calls onBackPressed().
+ * Registering this callback is what actually makes the car's Back button work.
+ * Returns an unregister action for onDestroy().
+ */
+fun Activity.registerCarxBack(onBack: () -> Unit): (() -> Unit)? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+    val callback = OnBackInvokedCallback { onBack() }
+    onBackInvokedDispatcher.registerOnBackInvokedCallback(
+        OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+        callback
+    )
+    return { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback) }
 }
 
 // ---------- Version-safe service start (API 23+) ----------
@@ -129,12 +155,10 @@ fun readLog(c: Context): String {
 
 // ---------- Welcome video ----------
 /** Private copy of the chosen video, so playback survives reboots and unplugged USB drives. */
-fun internalVideoFile(c: Context, landmarkId: String? = null): File? {
-    val prefix = videoFilePrefix(landmarkId)
-    return c.filesDir.listFiles()
-        ?.filter { it.isFile && it.name.startsWith(prefix) }
+fun internalVideoFile(c: Context): File? =
+    c.filesDir.listFiles()
+        ?.filter { it.isFile && it.name.startsWith("welcome_video") }
         ?.maxByOrNull { it.lastModified() }
-}
 
 /**
  * Opens the full-screen welcome video right away.
@@ -143,51 +167,31 @@ fun internalVideoFile(c: Context, landmarkId: String? = null): File? {
  * was opened with, so a retry alarm can tell whether the video already reached the
  * screen instead of launching a second copy.
  */
-fun startWelcomeActivity(
-    c: Context,
-    source: String,
-    token: Long,
-    landmarkId: String? = null
-): Boolean {
-    if (Prefs.sp(c).getString(videoPrefKey(landmarkId), null) == null) {
+fun startWelcomeActivity(c: Context, source: String, token: Long): Boolean {
+    if (DriveState.userLeftApp) {
+        logEvent(c, "VIDEO $source -> skipped (driver left app)")
+        return false
+    }
+    if (Prefs.sp(c).getString("video_uri", null) == null) {
         logEvent(c, "VIDEO $source -> skipped (no video)")
         return false
     }
     return try {
-        val intent = Intent(c, WelcomeActivity::class.java)
-            .putExtra("welcome_token", token)
-            .addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP
-            )
-        if (landmarkId != null) intent.putExtra("video_landmark", landmarkId)
-        c.startActivity(intent)
+        c.startActivity(
+            Intent(c, WelcomeActivity::class.java)
+                .putExtra("welcome_token", token)
+                .addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+        )
         logEvent(c, "VIDEO open ($source)")
         true
     } catch (e: Exception) {
         logEvent(c, "VIDEO start blocked: ${e.javaClass.simpleName}")
         false
     }
-}
-
-/**
- * Plays the clip assigned to an airport/tourist spot after its welcome banner.
- * The global "Every time" timer is deliberately not touched: place clips are
- * triggered by arrival, not by app opens.
- */
-fun playLandmarkVideo(c: Context, landmark: Landmark): Boolean {
-    if (!Prefs.sp(c).getBoolean("place_video_enabled", true)) return false
-    if (Prefs.sp(c).getString(videoPrefKey(landmark.id), null) == null) {
-        logEvent(c, "PLACE VIDEO ${landmark.name} -> no clip assigned")
-        return false
-    }
-    return startWelcomeActivity(
-        c,
-        "ARRIVAL ${landmark.name}",
-        System.currentTimeMillis(),
-        landmark.id
-    )
 }
 
 /**
@@ -415,6 +419,11 @@ fun notifyWelcomeReady(c: Context, token: Long) {
  * needs for its city banners. The SYSTEM page asks for that permission.
  */
 fun launchDashboard(c: Context, source: String): Boolean {
+    if (DriveState.userLeftApp) {
+        // Back/HOME means the driver left on purpose; do not pull them back.
+        logEvent(c, "$source -> dashboard skipped (driver left app)")
+        return false
+    }
     if (DriveState.welcomeVisible) {
         // Never cover the welcome video with the dashboard.
         logEvent(c, "$source -> dashboard deferred (welcome video)")
@@ -432,6 +441,28 @@ fun launchDashboard(c: Context, source: String): Boolean {
         true
     } catch (e: Exception) {
         logEvent(c, "$source -> dashboard blocked (${e.javaClass.simpleName})")
+        false
+    }
+}
+
+/**
+ * Explicit user gesture from an overlay or the mini strip. A double tap is a
+ * deliberate request, so it overrides the Back/HOME "driver left" guard.
+ */
+fun openCarxFromOverlay(c: Context, source: String): Boolean {
+    DriveState.userLeftApp = false
+    return try {
+        c.startActivity(
+            Intent(c, MainActivity::class.java).addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+            )
+        )
+        logEvent(c, "$source -> OPEN dashboard")
+        true
+    } catch (e: Exception) {
+        logEvent(c, "$source -> blocked (${e.javaClass.simpleName})")
         false
     }
 }
@@ -520,6 +551,472 @@ fun notifyDashboardReady(c: Context) {
 }
 
 // ---------- Animated, silent banner drawn over any app ----------
+/** Every full-screen banner stays up for exactly this long. */
+const val BANNER_DISPLAY_MS = 10_000L
+
+/** Different looks for the home arrival banner. They rotate on each arrival. */
+enum class HomeBannerStyle { NEON, MINIMAL, GOLD, TERMINAL }
+
+/**
+ * Shared home-banner state. Keeping it in prefs means the dashboard preview and
+ * the background service agree on what "current" and "latest" mean.
+ */
+object HomeBannerCycle {
+    private const val KEY_INDEX = "home_banner_index"
+    private const val KEY_LATEST = "home_banner_latest"
+
+    private fun styles() = HomeBannerStyle.values()
+
+    /** The style that will be used on the next real home arrival. */
+    fun next(c: Context): HomeBannerStyle {
+        val all = styles()
+        val index = Prefs.sp(c).getInt(KEY_INDEX, 0).coerceAtLeast(0)
+        return all[index % all.size]
+    }
+
+    /** The most recent style shown on a real home arrival. */
+    fun latest(c: Context): HomeBannerStyle {
+        val saved = Prefs.sp(c).getString(KEY_LATEST, null)
+        return styles().firstOrNull { it.name == saved } ?: styles()[0]
+    }
+
+    fun markShown(c: Context, style: HomeBannerStyle) {
+        val index = Prefs.sp(c).getInt(KEY_INDEX, 0).coerceAtLeast(0) + 1
+        Prefs.sp(c).edit()
+            .putInt(KEY_INDEX, index)
+            .putString(KEY_LATEST, style.name)
+            .apply()
+    }
+}
+
+/** Double-tap any full-screen overlay to return to the dashboard. */
+private fun setDoubleTapToOpen(view: View, onDoubleTap: () -> Unit) {
+    val listener = object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent): Boolean = true
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            onDoubleTap()
+            return true
+        }
+    }
+    val detector = GestureDetector(view.context, listener).apply {
+        setOnDoubleTapListener(listener)
+    }
+    view.isClickable = true
+    view.setOnTouchListener { v, event -> detector.onTouchEvent(event) }
+}
+
+private data class HomePalette(
+    val bgTop: String,
+    val bgBottom: String,
+    val driftTo: String,
+    val glow: String,
+    val accent: String,
+    val soft: String
+)
+
+/** Full-screen animated "HOME" arrival banner (landscape head unit). */
+class HomeBannerView(
+    context: Context,
+    private val style: HomeBannerStyle = HomeBannerStyle.NEON,
+    private val onFinished: () -> Unit = {},
+    private val onOpenApp: () -> Unit = {}
+) : FrameLayout(context) {
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val animators = mutableListOf<Animator>()
+
+    private val pal = when (style) {
+        HomeBannerStyle.NEON -> HomePalette("#001A0E", "#003D22", "#00130A", "#5500E676", "#00E676", "#B9F6CA")
+        HomeBannerStyle.MINIMAL -> HomePalette("#05070A", "#121820", "#020305", "#3316A5A5", "#E8F1F5", "#FFFFFF")
+        HomeBannerStyle.GOLD -> HomePalette("#1A1002", "#3D2604", "#120A01", "#66FFB300", "#FFC66D", "#FFE3AE")
+        HomeBannerStyle.TERMINAL -> HomePalette("#000000", "#071A0A", "#000000", "#3300FF66", "#39FF88", "#C8FFD9")
+    }
+    private val accentColor = Color.parseColor(pal.accent)
+    private val softColor = Color.parseColor(pal.soft)
+
+    private fun dp(v: Float) =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
+
+    private val bg = GradientDrawable(
+        GradientDrawable.Orientation.TL_BR,
+        intArrayOf(Color.parseColor(pal.bgTop), Color.parseColor(pal.bgBottom))
+    )
+    private val glow = View(context)
+    private val label = TextView(context)
+    private val lettersRow = LinearLayout(context)
+    private val accentLine = View(context)
+    private val subtitle = TextView(context)
+    private val scanline = View(context).apply {
+        visibility = if (style == HomeBannerStyle.TERMINAL) View.VISIBLE else View.GONE
+        val c = accentColor
+        background = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(
+                Color.TRANSPARENT,
+                Color.argb(0x33, Color.red(c), Color.green(c), Color.blue(c)),
+                Color.TRANSPARENT
+            )
+        )
+    }
+
+    private val homeText = "HOME"
+    private val labelText = "YOU HAVE REACHED"
+    private val subText = "SAFELY • KEEP THE VEHICLE IN IDLE\nBEFORE TURNING OFF"
+
+    init {
+        background = bg
+        // Single taps are swallowed; a double tap reopens the dashboard.
+        setDoubleTapToOpen(this) { onOpenApp() }
+
+        // Soft pulsing radial glow behind the text
+        val size = dp(760f).toInt()
+        glow.background = GradientDrawable().apply {
+            gradientType = GradientDrawable.RADIAL_GRADIENT
+            gradientRadius = dp(380f)
+            colors = intArrayOf(Color.parseColor(pal.glow), Color.TRANSPARENT)
+        }
+        addView(glow, LayoutParams(size, size, Gravity.CENTER))
+        addView(scanline, LayoutParams(MATCH_PARENT, dp(3f).toInt(), Gravity.TOP))
+
+        val column = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+        }
+        addView(column, LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            Gravity.CENTER
+        ))
+
+        label.apply {
+            text = labelText
+            alpha = 0f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, when (style) {
+                HomeBannerStyle.NEON -> 24f
+                HomeBannerStyle.MINIMAL -> 18f
+                HomeBannerStyle.GOLD -> 20f
+                HomeBannerStyle.TERMINAL -> 16f
+            })
+            setTextColor(softColor)
+            typeface = when (style) {
+                HomeBannerStyle.GOLD -> Typeface.create("serif", Typeface.BOLD)
+                HomeBannerStyle.TERMINAL -> Typeface.create("monospace", Typeface.BOLD)
+                HomeBannerStyle.MINIMAL -> Typeface.create("sans-serif-light", Typeface.NORMAL)
+                else -> Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            }
+            letterSpacing = when (style) {
+                HomeBannerStyle.MINIMAL -> 0.62f
+                HomeBannerStyle.GOLD -> 0.28f
+                HomeBannerStyle.TERMINAL -> 0.18f
+                else -> 0.45f
+            }
+            gravity = Gravity.CENTER
+        }
+        column.addView(label)
+
+        lettersRow.apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        homeText.forEach { ch ->
+            val tv = TextView(context).apply {
+                text = ch.toString()
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, when (style) {
+                    HomeBannerStyle.NEON -> 150f
+                    HomeBannerStyle.MINIMAL -> 165f
+                    HomeBannerStyle.GOLD -> 142f
+                    HomeBannerStyle.TERMINAL -> 118f
+                })
+                setTextColor(if (style == HomeBannerStyle.GOLD) accentColor else Color.WHITE)
+                typeface = when (style) {
+                    HomeBannerStyle.MINIMAL -> Typeface.create("sans-serif-thin", Typeface.NORMAL)
+                    HomeBannerStyle.GOLD -> Typeface.create("serif", Typeface.BOLD)
+                    HomeBannerStyle.TERMINAL -> Typeface.create("monospace", Typeface.BOLD)
+                    else -> Typeface.create("sans-serif-black", Typeface.BOLD)
+                }
+                letterSpacing = when (style) {
+                    HomeBannerStyle.MINIMAL -> 0.14f
+                    HomeBannerStyle.GOLD -> 0.04f
+                    HomeBannerStyle.TERMINAL -> 0.02f
+                    else -> 0.08f
+                }
+                setShadowLayer(if (style == HomeBannerStyle.MINIMAL) 0f else dp(24f),
+                    0f, 0f, accentColor)
+                alpha = 0f
+                scaleX = when (style) {
+                    HomeBannerStyle.NEON -> 2.2f
+                    HomeBannerStyle.GOLD -> 0.6f
+                    else -> 1f
+                }
+                scaleY = scaleX
+                translationY = when (style) {
+                    HomeBannerStyle.NEON -> -dp(60f)
+                    HomeBannerStyle.MINIMAL -> dp(40f)
+                    else -> 0f
+                }
+                rotationX = if (style == HomeBannerStyle.GOLD) -90f else 0f
+            }
+            lettersRow.addView(tv)
+        }
+        column.addView(lettersRow)
+
+        accentLine.apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(Color.TRANSPARENT, accentColor, Color.TRANSPARENT)
+            )
+            scaleX = 0f
+            pivotX = if (style == HomeBannerStyle.MINIMAL) 0f else 0.5f
+        }
+        column.addView(accentLine, LinearLayout.LayoutParams(
+            dp(when (style) {
+                HomeBannerStyle.MINIMAL -> 300f
+                HomeBannerStyle.GOLD -> 380f
+                HomeBannerStyle.TERMINAL -> 360f
+                else -> 420f
+            }).toInt(), dp(4f).toInt()
+        ).apply {
+            topMargin = dp(8f).toInt()
+            bottomMargin = dp(20f).toInt()
+        })
+
+        subtitle.apply {
+            text = subText
+            alpha = 0f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, when (style) {
+                HomeBannerStyle.MINIMAL -> 20f
+                HomeBannerStyle.GOLD -> 21f
+                HomeBannerStyle.TERMINAL -> 18f
+                else -> 22f
+            })
+            setTextColor(if (style == HomeBannerStyle.GOLD || style == HomeBannerStyle.TERMINAL) {
+                accentColor
+            } else Color.WHITE)
+            typeface = when (style) {
+                HomeBannerStyle.MINIMAL -> Typeface.create("serif", Typeface.ITALIC)
+                HomeBannerStyle.GOLD -> Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+                HomeBannerStyle.TERMINAL -> Typeface.create("monospace", Typeface.NORMAL)
+                else -> Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            }
+            letterSpacing = when (style) {
+                HomeBannerStyle.MINIMAL -> 0.2f
+                HomeBannerStyle.TERMINAL -> 0.06f
+                else -> 0.12f
+            }
+            gravity = Gravity.CENTER
+            setLineSpacing(dp(6f), 1f)
+        }
+        column.addView(subtitle)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        start()
+    }
+
+    override fun onDetachedFromWindow() {
+        handler.removeCallbacksAndMessages(null)
+        animators.forEach { it.cancel() }
+        animators.clear()
+        super.onDetachedFromWindow()
+    }
+
+    private fun track(a: Animator) = a.also { animators.add(it) }
+
+    private fun start() {
+        // Every banner, whatever its style, disappears after the same 10 seconds.
+        scheduleDismiss(BANNER_DISPLAY_MS)
+
+        // 1) Background colour drift + pulsing glow (loop until dismissed)
+        if (style != HomeBannerStyle.MINIMAL) {
+            track(ValueAnimator.ofObject(
+                ArgbEvaluator(), Color.parseColor(pal.bgBottom), Color.parseColor(pal.driftTo)
+            ).apply {
+                duration = if (style == HomeBannerStyle.GOLD) 4200L else 3500L
+                repeatCount = ValueAnimator.INFINITE
+                repeatMode = ValueAnimator.REVERSE
+                addUpdateListener {
+                    bg.colors = intArrayOf(Color.parseColor(pal.bgTop), it.animatedValue as Int)
+                }
+                start()
+            })
+        }
+        track(ObjectAnimator.ofPropertyValuesHolder(
+            glow,
+            PropertyValuesHolder.ofFloat(View.SCALE_X, 0.85f, 1.15f),
+            PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.85f, 1.15f),
+            PropertyValuesHolder.ofFloat(View.ALPHA, 0.6f, 1f)
+        ).apply {
+            duration = when (style) {
+                HomeBannerStyle.MINIMAL -> 3200L
+                HomeBannerStyle.GOLD -> 2600L
+                HomeBannerStyle.TERMINAL -> 1400L
+                else -> 2200L
+            }
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            interpolator = if (style == HomeBannerStyle.TERMINAL) {
+                LinearInterpolator()
+            } else AccelerateDecelerateInterpolator()
+            start()
+        })
+        if (style == HomeBannerStyle.TERMINAL) {
+            // A scan line sweeps down the terminal screen.
+            post {
+                val bottom = (if (height > 0) height else dp(800f).toInt()) + dp(30f).toInt()
+                track(ObjectAnimator.ofFloat(
+                    scanline, View.TRANSLATION_Y, -dp(30f), bottom.toFloat()
+                ).apply {
+                    duration = 2600L
+                    repeatCount = ValueAnimator.INFINITE
+                    interpolator = LinearInterpolator()
+                    start()
+                })
+            }
+        }
+
+        // 2) Label appears as one complete line
+        handler.postDelayed({
+            label.alpha = 0f
+            label.translationY = if (style == HomeBannerStyle.MINIMAL) dp(12f) else -dp(10f)
+            label.scaleX = if (style == HomeBannerStyle.GOLD) 0.9f else 1f
+            label.scaleY = label.scaleX
+            if (style == HomeBannerStyle.TERMINAL) {
+                track(ObjectAnimator.ofFloat(label, View.ALPHA, 0f, 1f, 0.3f, 1f).apply {
+                    duration = 520L
+                    start()
+                })
+            } else {
+                label.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
+                    .setDuration(when (style) {
+                        HomeBannerStyle.MINIMAL -> 600L
+                        HomeBannerStyle.GOLD -> 500L
+                        else -> 400L
+                    })
+                    .setInterpolator(if (style == HomeBannerStyle.GOLD) {
+                        OvershootInterpolator(0.8f)
+                    } else DecelerateInterpolator())
+                    .start()
+            }
+        }, 120L)
+
+        // 3) Big HOME letters appear together — no one-by-one typing
+        handler.postDelayed({
+            when (style) {
+                HomeBannerStyle.NEON -> animateLettersOvershoot()
+                HomeBannerStyle.MINIMAL -> animateLettersSlide()
+                HomeBannerStyle.GOLD -> animateLettersFlip()
+                HomeBannerStyle.TERMINAL -> animateLettersFlash()
+            }
+        }, when (style) {
+            HomeBannerStyle.NEON -> 600L
+            HomeBannerStyle.MINIMAL -> 420L
+            HomeBannerStyle.GOLD -> 760L
+            HomeBannerStyle.TERMINAL -> 300L
+        })
+
+        // 4) Accent line sweep (the terminal style uses a steady blink instead)
+        handler.postDelayed({
+            if (style == HomeBannerStyle.TERMINAL) {
+                track(ObjectAnimator.ofFloat(accentLine, View.ALPHA, 0.2f, 1f).apply {
+                    duration = 420L
+                    repeatCount = ValueAnimator.INFINITE
+                    repeatMode = ValueAnimator.REVERSE
+                    start()
+                })
+            } else {
+                accentLine.animate().scaleX(1f)
+                    .setDuration(if (style == HomeBannerStyle.MINIMAL) 900L else 600L)
+                    .setInterpolator(AccelerateDecelerateInterpolator()).start()
+            }
+        }, when (style) {
+            HomeBannerStyle.NEON -> 1700L
+            HomeBannerStyle.MINIMAL -> 1300L
+            HomeBannerStyle.GOLD -> 1800L
+            HomeBannerStyle.TERMINAL -> 1100L
+        })
+
+        // 5) Subtitle appears as one block, holds, then fades out
+        handler.postDelayed({
+            subtitle.alpha = 0f
+            subtitle.translationY = if (style == HomeBannerStyle.MINIMAL) dp(20f) else 0f
+            subtitle.scaleX = if (style == HomeBannerStyle.GOLD) 0.92f else 1f
+            subtitle.scaleY = subtitle.scaleX
+            if (style == HomeBannerStyle.TERMINAL) {
+                track(ObjectAnimator.ofFloat(subtitle, View.ALPHA, 0f, 1f, 0.4f, 1f).apply {
+                    duration = 500L
+                    start()
+                })
+            } else {
+                subtitle.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
+                    .setDuration(when (style) {
+                        HomeBannerStyle.MINIMAL -> 700L
+                        HomeBannerStyle.GOLD -> 600L
+                        else -> 480L
+                    })
+                    .setInterpolator(if (style == HomeBannerStyle.GOLD) {
+                        OvershootInterpolator(0.7f)
+                    } else DecelerateInterpolator())
+                    .start()
+            }
+        }, when (style) {
+            HomeBannerStyle.NEON -> 2300L
+            HomeBannerStyle.MINIMAL -> 1700L
+            HomeBannerStyle.GOLD -> 2600L
+            HomeBannerStyle.TERMINAL -> 1500L
+        })
+    }
+
+    private fun animateLettersOvershoot() {
+        for (i in 0 until lettersRow.childCount) {
+            lettersRow.getChildAt(i).animate()
+                .alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                .setDuration(650L)
+                .setInterpolator(OvershootInterpolator(2.2f)).start()
+        }
+    }
+
+    private fun animateLettersSlide() {
+        for (i in 0 until lettersRow.childCount) {
+            lettersRow.getChildAt(i).animate()
+                .alpha(1f).translationY(0f)
+                .setDuration(520L)
+                .setInterpolator(DecelerateInterpolator()).start()
+        }
+    }
+
+    private fun animateLettersFlip() {
+        for (i in 0 until lettersRow.childCount) {
+            lettersRow.getChildAt(i).animate()
+                .alpha(1f).scaleX(1f).scaleY(1f).rotationX(0f)
+                .setDuration(700L)
+                .setInterpolator(OvershootInterpolator(1.1f)).start()
+        }
+    }
+
+    /** All HOME letters flash in together; no glyph-by-glyph decode. */
+    private fun animateLettersFlash() {
+        for (i in 0 until lettersRow.childCount) {
+            lettersRow.getChildAt(i).animate()
+                .alpha(1f).scaleX(1f).scaleY(1f)
+                .setDuration(400L)
+                .setInterpolator(LinearInterpolator()).start()
+        }
+    }
+
+    private fun scheduleDismiss(delay: Long) {
+        handler.postDelayed({ dismiss() }, delay)
+    }
+
+    private fun dismiss() {
+        animate().alpha(0f).setDuration(400).withEndAction {
+            // Overlay views have no ViewGroup parent; PlaceBanner.remove() handles that.
+            (parent as? ViewGroup)?.removeView(this)
+            onFinished()
+        }.start()
+    }
+}
+
 class PlaceBanner(context: Context) {
 
     private val ctx = context.applicationContext
@@ -576,29 +1073,61 @@ class PlaceBanner(context: Context) {
             SplashStyle.STATE
         )
 
-    /** Home arrival is a full-screen green splash, like the city/district welcome. */
-    fun showHome(): Boolean =
-        showSplash(
-            "YOU HAVE REACHED",
-            "HOME",
-            "SAFELY • KEEP THE VEHICLE IN IDLE\nBEFORE TURNING OFF",
-            SplashStyle.HOME
-        )
+    /** Home arrival: animated full-screen banner, cycling through its styles. */
+    fun showHome(): Boolean {
+        val style = HomeBannerCycle.next(ctx)
+        HomeBannerCycle.markShown(ctx, style)
+        return showHomeStyle(style, "HOME BANNER")
+    }
 
-    /** Each arrival type gets its own palette: district amber, state violet, etc. */
+    /** Manual previews use the same code path but do not advance the rotation. */
+    fun previewCurrentHome(): Boolean = previewHome(HomeBannerCycle.next(ctx))
+
+    fun previewLatestHome(): Boolean = previewHome(HomeBannerCycle.latest(ctx))
+
+    fun previewHome(style: HomeBannerStyle): Boolean =
+        showHomeStyle(style, "HOME BANNER PREVIEW")
+
+    private fun showHomeStyle(style: HomeBannerStyle, logTag: String): Boolean {
+        if (!Settings.canDrawOverlays(ctx)) {
+            logEvent(ctx, "SPLASH blocked: overlay permission missing")
+            return false
+        }
+        logEvent(ctx, "$logTag ${style.name}")
+        handler.post {
+            remove()
+            lateinit var banner: HomeBannerView
+            banner = HomeBannerView(
+                ctx,
+                style,
+                onFinished = { if (current === banner) remove() },
+                onOpenApp = {
+                    openCarxFromOverlay(ctx, "BANNER double tap")
+                    handler.post { if (current === banner) remove() }
+                }
+            )
+            try {
+                wm.addView(banner, splashOverlayParams())
+            } catch (e: Exception) {
+                logEvent(ctx, "SPLASH error: ${e.javaClass.simpleName}")
+                return@post
+            }
+            current = banner
+            DriveState.citySplashVisible = true
+        }
+        return true
+    }
+
+    /** Each arrival type gets its own palette: district amber, places violet, etc. */
     private enum class SplashStyle { CITY, TOWN, DISTRICT, STATE, HOME, AIRPORT, SPOT }
 
+    /** Airports and tourist spots share the violet palette — no video step for either. */
     fun showLandmark(landmark: Landmark): Boolean = showSplash(
         "WELCOME TO",
         landmark.name,
         landmark.subtitle,
         if (landmark.kind == LandmarkKind.AIRPORT) SplashStyle.AIRPORT else SplashStyle.SPOT
     )
-
-    /** Cuts a banner short, e.g. before showing the clip assigned to that place. */
-    fun dismiss() {
-        handler.post { remove() }
-    }
 
     /** Full-screen "WELCOME TO <city>" splash, drawn over whatever app is in front. */
     private fun showSplash(
@@ -622,6 +1151,35 @@ class PlaceBanner(context: Context) {
         current?.let { try { wm.removeView(it) } catch (_: Exception) { } }
         current = null
         DriveState.citySplashVisible = false
+    }
+
+    /** Shared full-screen overlay params for every splash, including the home banner. */
+    @Suppress("DEPRECATION")
+    private fun splashOverlayParams(): WindowManager.LayoutParams {
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            WindowManager.LayoutParams.TYPE_SYSTEM_ALERT
+        }
+        return WindowManager.LayoutParams(
+            MATCH_PARENT, MATCH_PARENT,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            // Cover the system bars where the ROM allows it.
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                systemUiVisibility = (
+                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                                or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                                or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        )
+            }
+        }
     }
 
     /**
@@ -653,17 +1211,13 @@ class PlaceBanner(context: Context) {
         val accent = when {
             home -> 0xFF4ADE80.toInt()
             district -> 0xFFFFC66D.toInt()
-            stateChange -> 0xFFC084FC.toInt()
-            airport -> 0xFF38BDF8.toInt()
-            spot -> 0xFF34D399.toInt()
+            stateChange || airport || spot -> 0xFFC084FC.toInt()
             else -> 0xFF35E0C4.toInt()
         }
         val accentSoft = when {
             home -> 0xFFBBF7D0.toInt()
             district -> 0xFFFFE3AE.toInt()
-            stateChange -> 0xFFE9D5FF.toInt()
-            airport -> 0xFFBAE6FD.toInt()
-            spot -> 0xFFA7F3D0.toInt()
+            stateChange || airport || spot -> 0xFFE9D5FF.toInt()
             else -> 0xFFA8F0E4.toInt()
         }
 
@@ -673,9 +1227,8 @@ class PlaceBanner(context: Context) {
                 when {
                     home -> intArrayOf(0xF6061710.toInt(), 0xF60A2E1C.toInt(), 0xF606492B.toInt())
                     district -> intArrayOf(0xF60D0B06.toInt(), 0xF61C1408.toInt(), 0xF63A2408.toInt())
-                    stateChange -> intArrayOf(0xF60B0716.toInt(), 0xF6180B33.toInt(), 0xF6330A5C.toInt())
-                    airport -> intArrayOf(0xF6061220.toInt(), 0xF60A2140.toInt(), 0xF6063A62.toInt())
-                    spot -> intArrayOf(0xF6061712.toInt(), 0xF60A2E22.toInt(), 0xF6064936.toInt())
+                    stateChange || airport || spot ->
+                        intArrayOf(0xF60B0716.toInt(), 0xF6180B33.toInt(), 0xF6330A5C.toInt())
                     else -> intArrayOf(0xF6071018.toInt(), 0xF60A2530.toInt(), 0xF6073A31.toInt())
                 }
             )
@@ -690,9 +1243,7 @@ class PlaceBanner(context: Context) {
                 colors = when {
                     home -> intArrayOf(0x404ADE80, 0x004ADE80)
                     district -> intArrayOf(0x40FFC66D, 0x00FFC66D)
-                    stateChange -> intArrayOf(0x40C084FC, 0x00C084FC)
-                    airport -> intArrayOf(0x4038BDF8, 0x0038BDF8)
-                    spot -> intArrayOf(0x4034D399, 0x0034D399)
+                    stateChange || airport || spot -> intArrayOf(0x40C084FC, 0x00C084FC)
                     else -> intArrayOf(0x4035E0C4, 0x0035E0C4)
                 }
                 gradientRadius = dp(340).toFloat()
@@ -712,9 +1263,7 @@ class PlaceBanner(context: Context) {
             setTextColor(when {
                 home -> 0x804ADE80.toInt()
                 district -> 0x80FFC66D.toInt()
-                stateChange -> 0x80C084FC.toInt()
-                airport -> 0x8038BDF8.toInt()
-                spot -> 0x8034D399.toInt()
+                stateChange || airport || spot -> 0x80C084FC.toInt()
                 else -> 0x8035E0C4.toInt()
             })
             textSize = 11f
@@ -766,9 +1315,7 @@ class PlaceBanner(context: Context) {
             text = sub
             setTextColor(when {
                 home -> 0xFFDFFFE9.toInt()
-                stateChange -> 0xFFF3E8FF.toInt()
-                airport -> 0xFFE0F2FE.toInt()
-                spot -> 0xFFD1FAE5.toInt()
+                stateChange || airport || spot -> 0xFFF3E8FF.toInt()
                 else -> 0xFFD6FFF7.toInt()
             })
             textSize = 14f
@@ -781,32 +1328,7 @@ class PlaceBanner(context: Context) {
 
         root.addView(content, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
 
-        @Suppress("DEPRECATION")
-        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            WindowManager.LayoutParams.TYPE_SYSTEM_ALERT
-        }
-        val lp = WindowManager.LayoutParams(
-            MATCH_PARENT, MATCH_PARENT,
-            overlayType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            // Cover the system bars where the ROM allows it.
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                @Suppress("DEPRECATION")
-                systemUiVisibility = (
-                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                                or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                                or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                        )
-            }
-        }
+        val lp = splashOverlayParams()
         try {
             wm.addView(root, lp)
         } catch (e: Exception) {
@@ -815,6 +1337,13 @@ class PlaceBanner(context: Context) {
         }
         current = root
         DriveState.citySplashVisible = true
+        setDoubleTapToOpen(root) {
+            openCarxFromOverlay(ctx, "SPLASH double tap")
+            handler.post {
+                dismissTask?.let { task -> handler.removeCallbacks(task) }
+                if (current === root) remove()
+            }
+        }
 
         root.animate().alpha(1f).setDuration(260).start()
         content.scaleX = 0.94f
@@ -841,8 +1370,8 @@ class PlaceBanner(context: Context) {
             start()
         }
 
-        // Hold long enough to read the name, then fade the whole screen away.
-        val dismissAt = lineStart + 650 + (if (home) 9_600L else 8_600L)
+        // Every splash is held for the same 10 seconds, then fades away.
+        val dismissAt = BANNER_DISPLAY_MS
         dismissTask = Runnable {
             pulse?.cancel()
             pulse = null
@@ -940,7 +1469,6 @@ class TripService : Service() {
 
     /** Airports and tourist spots re-arm only after the vehicle leaves them. */
     private val landmarkArmed = LANDMARKS.map { it.id }.toMutableSet()
-    private val ui = Handler(Looper.getMainLooper())
 
     private var lastFixElapsed = 0L
     private var lastLat = 0.0
@@ -1114,6 +1642,8 @@ class TripService : Service() {
         }
         // The user may have just granted the overlay permission in Settings.
         if (::mini.isInitialized) {
+            // Opening carx clears a × dismissal, so the strip comes back as before.
+            if (intent?.getBooleanExtra("mini_reopen", false) == true) mini.resumeAfterAppOpen()
             applyMiniDashboard()
             if (intent?.getBooleanExtra("mini_reset", false) == true) mini.resetPosition()
         }
@@ -1230,18 +1760,8 @@ class TripService : Service() {
             lastDistrictName = effectiveDistrict
             lastStateName = effectiveState
             greeted = true
-
-            if (Prefs.sp(this).getBoolean("place_video_enabled", true) &&
-                Prefs.sp(this).getString(videoPrefKey(enteredLandmark.id), null) != null
-            ) {
-                // Show the place name briefly, then let its own clip take over.
-                banner.dismiss()
-                ui.postDelayed({
-                    if (!DriveState.welcomeVisible) {
-                        playLandmarkVideo(this@TripService, enteredLandmark)
-                    }
-                }, 1_200L)
-            }
+            // Airports and tourist spots get the violet full-screen welcome,
+            // just like a city. No clip has to be picked for it to work.
         }
 
         // An airport/spot welcome already covers the delayed boot greeting.
@@ -1366,9 +1886,7 @@ class WelcomeActivity : Activity() {
     private var started = false
     private var triedFallback = false
     private var closing = false
-
-    /** Null for the main startup video; an id when a place clip is playing. */
-    private var landmarkId: String? = null
+    private var unregisterBack: (() -> Unit)? = null
 
     /** Fires when the player never reports "prepared" (missing file, dead USB stick, …). */
     private val watchdog = Runnable {
@@ -1390,18 +1908,15 @@ class WelcomeActivity : Activity() {
             )
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        unregisterBack = registerCarxBack { onVideoBack() }
 
         val sp = Prefs.sp(this)
-        landmarkId = intent.getStringExtra("video_landmark")
-        val uri = sp.getString(videoPrefKey(landmarkId), null)
+        val uri = sp.getString("video_uri", null)
         if (uri == null) { finish(); return }
 
-        // A place clip must not consume the startup video's pending token.
-        if (landmarkId == null) {
-            markOnScreen(intent.getLongExtra("welcome_token", sp.getLong("welcome_token", 0L)))
-        } else {
-            DriveState.welcomeVisible = true
-        }
+        // The video itself is carx in front, so cancel any earlier Back/HOME exit.
+        DriveState.userLeftApp = false
+        markOnScreen(intent.getLongExtra("welcome_token", sp.getLong("welcome_token", 0L)))
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -1445,7 +1960,7 @@ class WelcomeActivity : Activity() {
     private fun playFallback(): Boolean {
         if (triedFallback) return false
         triedFallback = true
-        val copy = internalVideoFile(this, landmarkId) ?: return false
+        val copy = internalVideoFile(this) ?: return false
         logEvent(this, "VIDEO using internal copy")
         play(Uri.fromFile(copy).toString())
         ui.removeCallbacks(watchdog)
@@ -1458,24 +1973,31 @@ class WelcomeActivity : Activity() {
         closing = true
         ui.removeCallbacks(watchdog)
         DriveState.welcomeVisible = false
-        if (landmarkId == null) {
-            Prefs.sp(this).edit().putBoolean("welcome_pending", false).apply()
-        } else {
-            // Returning from a place clip must not immediately replay the main video.
-            DriveState.suppressWelcomeOnce = true
-        }
+        Prefs.sp(this).edit().putBoolean("welcome_pending", false).apply()
         finish()
         // The dashboard may not have opened behind the video (for example when
         // background app starts are restricted), so make sure it is next.
         if (!DriveState.dashboardVisible) {
-            launchDashboard(this, if (landmarkId == null) "VIDEO done" else "PLACE VIDEO done")
+            launchDashboard(this, "VIDEO done")
         }
     }
 
     /** Back must close the video the same way as a normal completion. */
-    override fun onBackPressed() {
+    private fun onVideoBack() {
         logEvent(this, "VIDEO back")
         finishVideo()
+    }
+
+    /** Older Android versions still deliver Back through this method. */
+    override fun onBackPressed() {
+        @Suppress("DEPRECATION")
+        onVideoBack()
+    }
+
+    /** HOME during the video is also a deliberate exit, not a request to auto-open. */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        DriveState.userLeftApp = true
     }
 
     /**
@@ -1506,13 +2028,8 @@ class WelcomeActivity : Activity() {
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
-        landmarkId = intent?.getStringExtra("video_landmark")
-        if (landmarkId == null) {
-            val token = intent?.getLongExtra("welcome_token", 0L) ?: 0L
-            if (token > 0L) markOnScreen(token)
-        } else {
-            DriveState.welcomeVisible = true
-        }
+        val token = intent?.getLongExtra("welcome_token", 0L) ?: 0L
+        if (token > 0L) markOnScreen(token)
         val vv = video ?: return
         if (!vv.isPlaying) vv.start()
     }
@@ -1529,11 +2046,10 @@ class WelcomeActivity : Activity() {
     }
 
     override fun onDestroy() {
+        unregisterBack?.invoke()
         ui.removeCallbacks(watchdog)
         DriveState.welcomeVisible = false
-        if (landmarkId == null) {
-            Prefs.sp(this).edit().putBoolean("welcome_pending", false).apply()
-        }
+        Prefs.sp(this).edit().putBoolean("welcome_pending", false).apply()
         video = null
         super.onDestroy()
     }

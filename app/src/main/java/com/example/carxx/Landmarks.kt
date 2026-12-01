@@ -4,8 +4,8 @@ package com.example.carxx
  * A place that gets its own arrival welcome, separate from the city/town system.
  *
  * Airports and tourist spots are not necessarily the nearest city, so they are
- * checked by their own coordinates. Each one can also have its own locally saved
- * welcome clip (assigned from the WELCOME VIDEO page).
+ * checked by their own coordinates. Arriving at one shows the same full-screen
+ * welcome as reaching a city — no clip has to be assigned for it to work.
  */
 enum class LandmarkKind { AIRPORT, SPOT }
 
@@ -160,16 +160,6 @@ val LANDMARKS: List<Landmark> = listOf(
 
 /** Must travel this far past a landmark before it can welcome again. */
 fun Landmark.exitRadiusM(): Double = radiusM + 1_200.0
-
-/** Shared preference keys for a place's optional clip; null means the main video. */
-fun videoPrefKey(landmarkId: String?): String =
-    if (landmarkId == null) "video_uri" else "place_video_${landmarkId}_uri"
-
-fun videoLabelPrefKey(landmarkId: String?): String =
-    if (landmarkId == null) "video_label" else "place_video_${landmarkId}_label"
-
-fun videoFilePrefix(landmarkId: String?): String =
-    if (landmarkId == null) "welcome_video" else "place_video_${landmarkId}_"
 
 /** Nearest landmark inside its own arrival radius, or null when away from all of them. */
 fun landmarkAt(lat: Double, lng: Double, landmarks: List<Landmark> = LANDMARKS): Landmark? =

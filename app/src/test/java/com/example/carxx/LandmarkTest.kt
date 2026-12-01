@@ -50,9 +50,11 @@ class LandmarkTest {
     }
 
     @Test
-    fun eachPlaceHasItsOwnVideoPreferenceKey() {
-        assertTrue(videoPrefKey(null) == "video_uri")
-        assertTrue(videoPrefKey("munnar") != videoPrefKey("ooty"))
-        assertTrue(videoLabelPrefKey("munnar") != videoLabelPrefKey("ooty"))
+    fun everyLandmarkHasSplashTextAndArrivalRadius() {
+        LANDMARKS.forEach {
+            assertTrue("missing name: ${it.id}", it.name.isNotBlank())
+            assertTrue("missing subtitle: ${it.id}", it.subtitle.isNotBlank())
+            assertTrue("bad radius: ${it.id}", it.radiusM > 0.0)
+        }
     }
 }

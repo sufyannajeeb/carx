@@ -24,4 +24,14 @@ class FormatTest {
     fun negativeValuesAreClamped() {
         assertEquals("0:00", formatClock(-30))
     }
+
+    @Test
+    fun drivingTimeIsReadable() {
+        assertEquals("0 min", formatTripDuration(0))
+        assertEquals("35 min", formatTripDuration(35 * 60))
+        assertEquals("1hr", formatTripDuration(3600))
+        assertEquals("1hr 10 min", formatTripDuration(3600 + 10 * 60))
+        assertEquals("2hr 5 min", formatTripDuration(7509))
+        assertEquals("0 min", formatTripDuration(-30))
+    }
 }
