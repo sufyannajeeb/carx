@@ -1,9 +1,6 @@
 package com.example.carxx
 
-import android.animation.Animator
-import android.animation.ArgbEvaluator
 import android.animation.ObjectAnimator
-import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
 import android.app.*
 import android.content.*
@@ -36,7 +33,6 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.DecelerateInterpolator
-import android.view.animation.LinearInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.*
 import android.window.OnBackInvokedCallback
@@ -170,6 +166,12 @@ fun internalVideoFile(c: Context): File? =
 fun startWelcomeActivity(c: Context, source: String, token: Long): Boolean {
     if (DriveState.userLeftApp) {
         logEvent(c, "VIDEO $source -> skipped (driver left app)")
+        return false
+    }
+    if (!DriveState.dashboardVisible) {
+        // Never pop the video over the reverse camera or any other app. A fresh
+        // launch sets dashboardVisible just before this call.
+        logEvent(c, "VIDEO $source -> skipped (dashboard not in front)")
         return false
     }
     if (Prefs.sp(c).getString("video_uri", null) == null) {
@@ -336,13 +338,11 @@ fun poweredOnRecently(c: Context): Boolean {
 /**
  * Plays the welcome video when carx comes to the foreground.
  *
- * Opening the app is now the trigger — a reboot does not start the video by
- * itself. Because the dashboard is visible, Android never blocks this start.
- * The saved repeat interval still prevents the video from playing on every
- * resume.
+ * The trigger is a fresh app open: the welcome video is checked once when
+ * [MainActivity] is created. Returning from the reverse camera, HOME or any
+ * other app only resumes the existing activity and never replays it.
  *
- * [firstOpen] is true for the first resume after the app was opened from the
- * launcher / home screen (or brought back from the background).
+ * [firstOpen] is true for the first resume of a freshly opened activity.
  */
 fun welcomeOnDashboardOpen(c: Context, firstOpen: Boolean): Boolean {
     val sp = Prefs.sp(c)
@@ -554,8 +554,8 @@ fun notifyDashboardReady(c: Context) {
 /** Every full-screen banner stays up for exactly this long. */
 const val BANNER_DISPLAY_MS = 10_000L
 
-/** Different looks for the home arrival banner. They rotate on each arrival. */
-enum class HomeBannerStyle { NEON, MINIMAL, GOLD, TERMINAL }
+/** The home arrival banner uses one clean, premium white design. */
+enum class HomeBannerStyle { WHITE }
 
 /**
  * Shared home-banner state. Keeping it in prefs means the dashboard preview and
@@ -605,209 +605,197 @@ private fun setDoubleTapToOpen(view: View, onDoubleTap: () -> Unit) {
     view.setOnTouchListener { v, event -> detector.onTouchEvent(event) }
 }
 
-private data class HomePalette(
-    val bgTop: String,
-    val bgBottom: String,
-    val driftTo: String,
-    val glow: String,
-    val accent: String,
-    val soft: String
-)
-
-/** Full-screen animated "HOME" arrival banner (landscape head unit). */
+/** Full-screen "HOME" arrival banner (landscape head unit), styled like the city welcome. */
 class HomeBannerView(
     context: Context,
-    private val style: HomeBannerStyle = HomeBannerStyle.NEON,
     private val onFinished: () -> Unit = {},
     private val onOpenApp: () -> Unit = {}
 ) : FrameLayout(context) {
 
     private val handler = Handler(Looper.getMainLooper())
-    private val animators = mutableListOf<Animator>()
-
-    private val pal = when (style) {
-        HomeBannerStyle.NEON -> HomePalette("#001A0E", "#003D22", "#00130A", "#5500E676", "#00E676", "#B9F6CA")
-        HomeBannerStyle.MINIMAL -> HomePalette("#05070A", "#121820", "#020305", "#3316A5A5", "#E8F1F5", "#FFFFFF")
-        HomeBannerStyle.GOLD -> HomePalette("#1A1002", "#3D2604", "#120A01", "#66FFB300", "#FFC66D", "#FFE3AE")
-        HomeBannerStyle.TERMINAL -> HomePalette("#000000", "#071A0A", "#000000", "#3300FF66", "#39FF88", "#C8FFD9")
-    }
-    private val accentColor = Color.parseColor(pal.accent)
-    private val softColor = Color.parseColor(pal.soft)
 
     private fun dp(v: Float) =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
 
-    private val bg = GradientDrawable(
-        GradientDrawable.Orientation.TL_BR,
-        intArrayOf(Color.parseColor(pal.bgTop), Color.parseColor(pal.bgBottom))
-    )
-    private val glow = View(context)
-    private val label = TextView(context)
-    private val lettersRow = LinearLayout(context)
-    private val accentLine = View(context)
-    private val subtitle = TextView(context)
-    private val scanline = View(context).apply {
-        visibility = if (style == HomeBannerStyle.TERMINAL) View.VISIBLE else View.GONE
-        val c = accentColor
-        background = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(
-                Color.TRANSPARENT,
-                Color.argb(0x33, Color.red(c), Color.green(c), Color.blue(c)),
-                Color.TRANSPARENT
-            )
-        )
-    }
+    private val accent = Color.parseColor("#8686AC")
+    private val ink = Color.WHITE
+    private val soft = Color.parseColor("#DDDDEE")
 
-    private val homeText = "HOME"
-    private val labelText = "YOU HAVE REACHED"
-    private val subText = "SAFELY • KEEP THE VEHICLE IN IDLE\nBEFORE TURNING OFF"
+    private val stage1 = LinearLayout(context)
+    private val brand = TextView(context)
+    private val welcomeBack = TextView(context)
+    private val reachedRow = LinearLayout(context)
+    private val stageLine = View(context)
+
+    private val stage2 = LinearLayout(context)
+    private val instruction = TextView(context)
+    private val rideHeading = TextView(context)
+    private val statsRow = LinearLayout(context)
+    private val statTiles = mutableListOf<LinearLayout>()
+
+    private val reachedText = "REACHED HOME"
 
     init {
-        background = bg
-        // Single taps are swallowed; a double tap reopens the dashboard.
         setDoubleTapToOpen(this) { onOpenApp() }
 
-        // Soft pulsing radial glow behind the text
-        val size = dp(760f).toInt()
-        glow.background = GradientDrawable().apply {
-            gradientType = GradientDrawable.RADIAL_GRADIENT
-            gradientRadius = dp(380f)
-            colors = intArrayOf(Color.parseColor(pal.glow), Color.TRANSPARENT)
-        }
-        addView(glow, LayoutParams(size, size, Gravity.CENTER))
-        addView(scanline, LayoutParams(MATCH_PARENT, dp(3f).toInt(), Gravity.TOP))
+        // Full-screen gradient, exactly like the normal city welcome.
+        background = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(0xFF272757.toInt(), 0xFF8686AC.toInt())
+        )
 
-        val column = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-        }
-        addView(column, LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            Gravity.CENTER
-        ))
+        buildStageOne()
+        buildStageTwo()
+    }
 
-        label.apply {
-            text = labelText
+    private fun buildStageOne() {
+        stage1.orientation = LinearLayout.VERTICAL
+        stage1.gravity = Gravity.CENTER_HORIZONTAL
+        stage1.setPadding(dp(36f).toInt(), dp(20f).toInt(), dp(36f).toInt(), dp(20f).toInt())
+        addView(stage1, LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
+        setDoubleTapToOpen(stage1) { onOpenApp() }
+
+        brand.apply {
+            text = "CARX"
             alpha = 0f
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, when (style) {
-                HomeBannerStyle.NEON -> 24f
-                HomeBannerStyle.MINIMAL -> 18f
-                HomeBannerStyle.GOLD -> 20f
-                HomeBannerStyle.TERMINAL -> 16f
-            })
-            setTextColor(softColor)
-            typeface = when (style) {
-                HomeBannerStyle.GOLD -> Typeface.create("serif", Typeface.BOLD)
-                HomeBannerStyle.TERMINAL -> Typeface.create("monospace", Typeface.BOLD)
-                HomeBannerStyle.MINIMAL -> Typeface.create("sans-serif-light", Typeface.NORMAL)
-                else -> Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            }
-            letterSpacing = when (style) {
-                HomeBannerStyle.MINIMAL -> 0.62f
-                HomeBannerStyle.GOLD -> 0.28f
-                HomeBannerStyle.TERMINAL -> 0.18f
-                else -> 0.45f
-            }
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(0xCC8686AC.toInt())
+            letterSpacing = 0.45f
             gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
-        column.addView(label)
+        stage1.addView(brand)
 
-        lettersRow.apply {
+        welcomeBack.apply {
+            text = "WELCOME BACK"
+            alpha = 0f
+            translationY = -dp(8f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(soft)
+            letterSpacing = 0.32f
+            gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(0, dp(14f).toInt(), 0, dp(8f).toInt())
+        }
+        stage1.addView(welcomeBack)
+
+        reachedRow.apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        homeText.forEach { ch ->
+        val screenDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
+        val reachedSize = (screenDp * 0.09f).coerceIn(44f, 96f)
+        reachedText.forEach { ch ->
             val tv = TextView(context).apply {
-                text = ch.toString()
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, when (style) {
-                    HomeBannerStyle.NEON -> 150f
-                    HomeBannerStyle.MINIMAL -> 165f
-                    HomeBannerStyle.GOLD -> 142f
-                    HomeBannerStyle.TERMINAL -> 118f
-                })
-                setTextColor(if (style == HomeBannerStyle.GOLD) accentColor else Color.WHITE)
-                typeface = when (style) {
-                    HomeBannerStyle.MINIMAL -> Typeface.create("sans-serif-thin", Typeface.NORMAL)
-                    HomeBannerStyle.GOLD -> Typeface.create("serif", Typeface.BOLD)
-                    HomeBannerStyle.TERMINAL -> Typeface.create("monospace", Typeface.BOLD)
-                    else -> Typeface.create("sans-serif-black", Typeface.BOLD)
-                }
-                letterSpacing = when (style) {
-                    HomeBannerStyle.MINIMAL -> 0.14f
-                    HomeBannerStyle.GOLD -> 0.04f
-                    HomeBannerStyle.TERMINAL -> 0.02f
-                    else -> 0.08f
-                }
-                setShadowLayer(if (style == HomeBannerStyle.MINIMAL) 0f else dp(24f),
-                    0f, 0f, accentColor)
+                text = if (ch == ' ') " " else ch.toString()
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, reachedSize)
+                setTextColor(ink)
+                typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+                letterSpacing = 0.06f
+                includeFontPadding = false
                 alpha = 0f
-                scaleX = when (style) {
-                    HomeBannerStyle.NEON -> 2.2f
-                    HomeBannerStyle.GOLD -> 0.6f
-                    else -> 1f
-                }
-                scaleY = scaleX
-                translationY = when (style) {
-                    HomeBannerStyle.NEON -> -dp(60f)
-                    HomeBannerStyle.MINIMAL -> dp(40f)
-                    else -> 0f
-                }
-                rotationX = if (style == HomeBannerStyle.GOLD) -90f else 0f
+                translationY = -dp(32f)
             }
-            lettersRow.addView(tv)
+            reachedRow.addView(tv)
         }
-        column.addView(lettersRow)
+        stage1.addView(reachedRow)
 
-        accentLine.apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(Color.TRANSPARENT, accentColor, Color.TRANSPARENT)
-            )
-            scaleX = 0f
-            pivotX = if (style == HomeBannerStyle.MINIMAL) 0f else 0.5f
-        }
-        column.addView(accentLine, LinearLayout.LayoutParams(
-            dp(when (style) {
-                HomeBannerStyle.MINIMAL -> 300f
-                HomeBannerStyle.GOLD -> 380f
-                HomeBannerStyle.TERMINAL -> 360f
-                else -> 420f
-            }).toInt(), dp(4f).toInt()
-        ).apply {
-            topMargin = dp(8f).toInt()
-            bottomMargin = dp(20f).toInt()
+        stageLine.background = GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT,
+            intArrayOf(Color.TRANSPARENT, accent, Color.TRANSPARENT)
+        )
+        stageLine.scaleX = 0f
+        stageLine.pivotX = 0.5f
+        stage1.addView(stageLine, LinearLayout.LayoutParams(MATCH_PARENT, dp(2f).toInt()).apply {
+            topMargin = dp(26f).toInt()
         })
+    }
 
-        subtitle.apply {
-            text = subText
-            alpha = 0f
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, when (style) {
-                HomeBannerStyle.MINIMAL -> 20f
-                HomeBannerStyle.GOLD -> 21f
-                HomeBannerStyle.TERMINAL -> 18f
-                else -> 22f
-            })
-            setTextColor(if (style == HomeBannerStyle.GOLD || style == HomeBannerStyle.TERMINAL) {
-                accentColor
-            } else Color.WHITE)
-            typeface = when (style) {
-                HomeBannerStyle.MINIMAL -> Typeface.create("serif", Typeface.ITALIC)
-                HomeBannerStyle.GOLD -> Typeface.create("sans-serif-condensed", Typeface.NORMAL)
-                HomeBannerStyle.TERMINAL -> Typeface.create("monospace", Typeface.NORMAL)
-                else -> Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            }
-            letterSpacing = when (style) {
-                HomeBannerStyle.MINIMAL -> 0.2f
-                HomeBannerStyle.TERMINAL -> 0.06f
-                else -> 0.12f
-            }
+    private fun buildStageTwo() {
+        stage2.orientation = LinearLayout.VERTICAL
+        stage2.gravity = Gravity.CENTER_HORIZONTAL
+        stage2.setPadding(dp(36f).toInt(), dp(20f).toInt(), dp(36f).toInt(), dp(20f).toInt())
+        stage2.alpha = 0f
+        stage2.translationY = dp(26f)
+        addView(stage2, LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
+        setDoubleTapToOpen(stage2) { onOpenApp() }
+
+        instruction.apply {
+            text = "KEEP THE VEHICLE IN IDLE\nBEFORE TURNING OFF"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTextColor(soft)
+            letterSpacing = 0.16f
             gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setLineSpacing(dp(6f), 1f)
         }
-        column.addView(subtitle)
+        stage2.addView(instruction)
+
+        rideHeading.apply {
+            text = "TODAY'S RIDE"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(0xCC8686AC.toInt())
+            letterSpacing = 0.34f
+            gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(0, dp(30f).toInt(), 0, 0)
+        }
+        stage2.addView(rideHeading)
+
+        statsRow.apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(14f).toInt(), 0, 0)
+        }
+        val distanceTile = statTile("DISTANCE", formatKm(DriveState.tripKm))
+        val timeTile = statTile("DRIVE TIME", formatTripDuration(DriveState.tripSeconds))
+        statsRow.addView(distanceTile, LinearLayout.LayoutParams(
+            dp(250f).toInt(), WRAP_CONTENT
+        ).apply { rightMargin = dp(9f).toInt() })
+        statsRow.addView(timeTile, LinearLayout.LayoutParams(
+            dp(250f).toInt(), WRAP_CONTENT
+        ).apply { leftMargin = dp(9f).toInt() })
+        statTiles.add(distanceTile)
+        statTiles.add(timeTile)
+        stage2.addView(statsRow)
     }
+
+    private fun statTile(labelText: String, valueText: String): LinearLayout =
+        LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(28f).toInt(), dp(22f).toInt(), dp(28f).toInt(), dp(22f).toInt())
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(0xB3272757.toInt(), 0x99272757.toInt())
+            ).apply {
+                cornerRadius = dp(22f)
+                setStroke(dp(1f).toInt(), 0x33FFFFFF)
+            }
+            elevation = dp(10f)
+            alpha = 0f
+            translationY = dp(18f)
+            scaleX = 0.94f
+            scaleY = 0.94f
+
+            addView(TextView(context).apply {
+                text = labelText
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(soft)
+                letterSpacing = 0.24f
+                gravity = Gravity.CENTER
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            })
+            addView(TextView(context).apply {
+                text = valueText
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
+                setTextColor(ink)
+                gravity = Gravity.CENTER
+                typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+                includeFontPadding = false
+                setPadding(0, dp(8f).toInt(), 0, 0)
+            })
+        }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
@@ -816,191 +804,64 @@ class HomeBannerView(
 
     override fun onDetachedFromWindow() {
         handler.removeCallbacksAndMessages(null)
-        animators.forEach { it.cancel() }
-        animators.clear()
         super.onDetachedFromWindow()
     }
 
-    private fun track(a: Animator) = a.also { animators.add(it) }
-
     private fun start() {
-        // Every banner, whatever its style, disappears after the same 10 seconds.
+        // Every banner disappears after the same 10 seconds.
         scheduleDismiss(BANNER_DISPLAY_MS)
 
-        // 1) Background colour drift + pulsing glow (loop until dismissed)
-        if (style != HomeBannerStyle.MINIMAL) {
-            track(ValueAnimator.ofObject(
-                ArgbEvaluator(), Color.parseColor(pal.bgBottom), Color.parseColor(pal.driftTo)
-            ).apply {
-                duration = if (style == HomeBannerStyle.GOLD) 4200L else 3500L
-                repeatCount = ValueAnimator.INFINITE
-                repeatMode = ValueAnimator.REVERSE
-                addUpdateListener {
-                    bg.colors = intArrayOf(Color.parseColor(pal.bgTop), it.animatedValue as Int)
-                }
-                start()
-            })
-        }
-        track(ObjectAnimator.ofPropertyValuesHolder(
-            glow,
-            PropertyValuesHolder.ofFloat(View.SCALE_X, 0.85f, 1.15f),
-            PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.85f, 1.15f),
-            PropertyValuesHolder.ofFloat(View.ALPHA, 0.6f, 1f)
-        ).apply {
-            duration = when (style) {
-                HomeBannerStyle.MINIMAL -> 3200L
-                HomeBannerStyle.GOLD -> 2600L
-                HomeBannerStyle.TERMINAL -> 1400L
-                else -> 2200L
-            }
-            repeatCount = ValueAnimator.INFINITE
-            repeatMode = ValueAnimator.REVERSE
-            interpolator = if (style == HomeBannerStyle.TERMINAL) {
-                LinearInterpolator()
-            } else AccelerateDecelerateInterpolator()
-            start()
-        })
-        if (style == HomeBannerStyle.TERMINAL) {
-            // A scan line sweeps down the terminal screen.
-            post {
-                val bottom = (if (height > 0) height else dp(800f).toInt()) + dp(30f).toInt()
-                track(ObjectAnimator.ofFloat(
-                    scanline, View.TRANSLATION_Y, -dp(30f), bottom.toFloat()
-                ).apply {
-                    duration = 2600L
-                    repeatCount = ValueAnimator.INFINITE
-                    interpolator = LinearInterpolator()
-                    start()
-                })
-            }
-        }
+        // Stage 1: "WELCOME BACK / REACHED HOME".
+        brand.animate().alpha(1f).setDuration(420L).start()
+        welcomeBack.animate().alpha(1f).translationY(0f)
+            .setStartDelay(180L).setDuration(480L)
+            .setInterpolator(DecelerateInterpolator()).start()
 
-        // 2) Label appears as one complete line
-        handler.postDelayed({
-            label.alpha = 0f
-            label.translationY = if (style == HomeBannerStyle.MINIMAL) dp(12f) else -dp(10f)
-            label.scaleX = if (style == HomeBannerStyle.GOLD) 0.9f else 1f
-            label.scaleY = label.scaleX
-            if (style == HomeBannerStyle.TERMINAL) {
-                track(ObjectAnimator.ofFloat(label, View.ALPHA, 0f, 1f, 0.3f, 1f).apply {
-                    duration = 520L
-                    start()
-                })
-            } else {
-                label.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
-                    .setDuration(when (style) {
-                        HomeBannerStyle.MINIMAL -> 600L
-                        HomeBannerStyle.GOLD -> 500L
-                        else -> 400L
-                    })
-                    .setInterpolator(if (style == HomeBannerStyle.GOLD) {
-                        OvershootInterpolator(0.8f)
-                    } else DecelerateInterpolator())
+        for (i in 0 until reachedRow.childCount) {
+            val letter = reachedRow.getChildAt(i)
+            handler.postDelayed({
+                letter.animate()
+                    .alpha(1f).translationY(0f)
+                    .setDuration(560L)
+                    .setInterpolator(DecelerateInterpolator())
                     .start()
-            }
-        }, 120L)
-
-        // 3) Big HOME letters appear together — no one-by-one typing
-        handler.postDelayed({
-            when (style) {
-                HomeBannerStyle.NEON -> animateLettersOvershoot()
-                HomeBannerStyle.MINIMAL -> animateLettersSlide()
-                HomeBannerStyle.GOLD -> animateLettersFlip()
-                HomeBannerStyle.TERMINAL -> animateLettersFlash()
-            }
-        }, when (style) {
-            HomeBannerStyle.NEON -> 600L
-            HomeBannerStyle.MINIMAL -> 420L
-            HomeBannerStyle.GOLD -> 760L
-            HomeBannerStyle.TERMINAL -> 300L
-        })
-
-        // 4) Accent line sweep (the terminal style uses a steady blink instead)
-        handler.postDelayed({
-            if (style == HomeBannerStyle.TERMINAL) {
-                track(ObjectAnimator.ofFloat(accentLine, View.ALPHA, 0.2f, 1f).apply {
-                    duration = 420L
-                    repeatCount = ValueAnimator.INFINITE
-                    repeatMode = ValueAnimator.REVERSE
-                    start()
-                })
-            } else {
-                accentLine.animate().scaleX(1f)
-                    .setDuration(if (style == HomeBannerStyle.MINIMAL) 900L else 600L)
-                    .setInterpolator(AccelerateDecelerateInterpolator()).start()
-            }
-        }, when (style) {
-            HomeBannerStyle.NEON -> 1700L
-            HomeBannerStyle.MINIMAL -> 1300L
-            HomeBannerStyle.GOLD -> 1800L
-            HomeBannerStyle.TERMINAL -> 1100L
-        })
-
-        // 5) Subtitle appears as one block, holds, then fades out
-        handler.postDelayed({
-            subtitle.alpha = 0f
-            subtitle.translationY = if (style == HomeBannerStyle.MINIMAL) dp(20f) else 0f
-            subtitle.scaleX = if (style == HomeBannerStyle.GOLD) 0.92f else 1f
-            subtitle.scaleY = subtitle.scaleX
-            if (style == HomeBannerStyle.TERMINAL) {
-                track(ObjectAnimator.ofFloat(subtitle, View.ALPHA, 0f, 1f, 0.4f, 1f).apply {
-                    duration = 500L
-                    start()
-                })
-            } else {
-                subtitle.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
-                    .setDuration(when (style) {
-                        HomeBannerStyle.MINIMAL -> 700L
-                        HomeBannerStyle.GOLD -> 600L
-                        else -> 480L
-                    })
-                    .setInterpolator(if (style == HomeBannerStyle.GOLD) {
-                        OvershootInterpolator(0.7f)
-                    } else DecelerateInterpolator())
-                    .start()
-            }
-        }, when (style) {
-            HomeBannerStyle.NEON -> 2300L
-            HomeBannerStyle.MINIMAL -> 1700L
-            HomeBannerStyle.GOLD -> 2600L
-            HomeBannerStyle.TERMINAL -> 1500L
-        })
-    }
-
-    private fun animateLettersOvershoot() {
-        for (i in 0 until lettersRow.childCount) {
-            lettersRow.getChildAt(i).animate()
-                .alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
-                .setDuration(650L)
-                .setInterpolator(OvershootInterpolator(2.2f)).start()
+            }, 260L + i * 42L)
         }
-    }
 
-    private fun animateLettersSlide() {
-        for (i in 0 until lettersRow.childCount) {
-            lettersRow.getChildAt(i).animate()
-                .alpha(1f).translationY(0f)
+        val lineStart = 260L + reachedRow.childCount * 42L
+        handler.postDelayed({
+            stageLine.animate()
+                .scaleX(1f)
+                .setDuration(680L)
+                .setInterpolator(AccelerateDecelerateInterpolator())
+                .start()
+        }, lineStart)
+
+        // Stage 1 fades away, then the idle message and trip stats fade in.
+        handler.postDelayed({
+            stage1.animate()
+                .alpha(0f).translationY(-dp(24f))
                 .setDuration(520L)
-                .setInterpolator(DecelerateInterpolator()).start()
-        }
-    }
+                .setInterpolator(AccelerateDecelerateInterpolator())
+                .start()
+        }, 2300L)
 
-    private fun animateLettersFlip() {
-        for (i in 0 until lettersRow.childCount) {
-            lettersRow.getChildAt(i).animate()
-                .alpha(1f).scaleX(1f).scaleY(1f).rotationX(0f)
-                .setDuration(700L)
-                .setInterpolator(OvershootInterpolator(1.1f)).start()
-        }
-    }
+        handler.postDelayed({
+            stage2.animate()
+                .alpha(1f).translationY(0f)
+                .setDuration(680L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        }, 2750L)
 
-    /** All HOME letters flash in together; no glyph-by-glyph decode. */
-    private fun animateLettersFlash() {
-        for (i in 0 until lettersRow.childCount) {
-            lettersRow.getChildAt(i).animate()
-                .alpha(1f).scaleX(1f).scaleY(1f)
-                .setDuration(400L)
-                .setInterpolator(LinearInterpolator()).start()
+        statTiles.forEachIndexed { i, tile ->
+            handler.postDelayed({
+                tile.animate()
+                    .alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
+                    .setDuration(600L)
+                    .setInterpolator(OvershootInterpolator(0.5f))
+                    .start()
+            }, 3000L + i * 160L)
         }
     }
 
@@ -1009,7 +870,7 @@ class HomeBannerView(
     }
 
     private fun dismiss() {
-        animate().alpha(0f).setDuration(400).withEndAction {
+        animate().alpha(0f).setDuration(450L).withEndAction {
             // Overlay views have no ViewGroup parent; PlaceBanner.remove() handles that.
             (parent as? ViewGroup)?.removeView(this)
             onFinished()
@@ -1030,25 +891,32 @@ class PlaceBanner(context: Context) {
 
     fun showCity(city: City, boot: Boolean): Boolean {
         val title = if (boot) "YOU ARE IN" else "WELCOME TO"
+        val homeTown = city.name == HOMETOWN
         val sub = when {
-            city.name == HOMETOWN -> "HOME TOWN • ${city.district.uppercase()} DISTRICT"
+            homeTown -> "HOME TOWN • ${city.district.uppercase()} DISTRICT"
             boot -> "HAVE A SAFE JOURNEY\n${city.district.uppercase()} DISTRICT"
             else -> "${city.district.uppercase()} DISTRICT"
         }
-        return showSplash(title, city.name, sub, SplashStyle.CITY)
+        return showSplash(
+            title,
+            city.name,
+            sub,
+            if (homeTown) SplashStyle.HOME else SplashStyle.CITY
+        )
     }
 
     /**
      * Town-centre greeting: shown only when the vehicle actually reaches the town
      * (about 1 km around its centre), not merely when the district changes. It uses
      * the teal city style so it is clearly different from the amber district splash.
+     * Home town centre keeps the full-screen #272757 / #8686AC home welcome.
      */
     fun showTown(city: City): Boolean =
         showSplash(
             "WELCOME TO",
             city.name,
             "${city.district.uppercase()} DISTRICT • TOWN CENTRE\nDRIVE SAFE",
-            SplashStyle.TOWN
+            if (city.name == HOMETOWN) SplashStyle.HOME else SplashStyle.TOWN
         )
 
     /**
@@ -1099,7 +967,6 @@ class PlaceBanner(context: Context) {
             lateinit var banner: HomeBannerView
             banner = HomeBannerView(
                 ctx,
-                style,
                 onFinished = { if (current === banner) remove() },
                 onOpenApp = {
                     openCarxFromOverlay(ctx, "BANNER double tap")
@@ -1185,7 +1052,7 @@ class PlaceBanner(context: Context) {
     /**
      * Full-screen splash: a dark gradient fills the whole display, the place name
      * animates in letter by letter, then the splash fades away by itself. The home
-     * arrival uses the same full-screen treatment with a green palette.
+     * arrival uses the same full-screen treatment with the #272757 / #8686AC palette.
      */
     private fun buildSplash(title: String, name: String, sub: String, style: SplashStyle) {
         remove()
@@ -1209,13 +1076,13 @@ class PlaceBanner(context: Context) {
         val nameSize = min(desired, fitted)
 
         val accent = when {
-            home -> 0xFF4ADE80.toInt()
+            home -> 0xFF8686AC.toInt()
             district -> 0xFFFFC66D.toInt()
             stateChange || airport || spot -> 0xFFC084FC.toInt()
             else -> 0xFF35E0C4.toInt()
         }
         val accentSoft = when {
-            home -> 0xFFBBF7D0.toInt()
+            home -> 0xFFDDDDEE.toInt()
             district -> 0xFFFFE3AE.toInt()
             stateChange || airport || spot -> 0xFFE9D5FF.toInt()
             else -> 0xFFA8F0E4.toInt()
@@ -1225,7 +1092,7 @@ class PlaceBanner(context: Context) {
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
                 when {
-                    home -> intArrayOf(0xF6061710.toInt(), 0xF60A2E1C.toInt(), 0xF606492B.toInt())
+                    home -> intArrayOf(0xF6272757.toInt(), 0xF68686AC.toInt())
                     district -> intArrayOf(0xF60D0B06.toInt(), 0xF61C1408.toInt(), 0xF63A2408.toInt())
                     stateChange || airport || spot ->
                         intArrayOf(0xF60B0716.toInt(), 0xF6180B33.toInt(), 0xF6330A5C.toInt())
@@ -1235,16 +1102,16 @@ class PlaceBanner(context: Context) {
             alpha = 0f
         }
 
-        // Soft halo behind the name.
+        // Soft halo behind the name (home uses no halo — just the flat gradient).
         val glow = View(ctx).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 gradientType = GradientDrawable.RADIAL_GRADIENT
-                colors = when {
-                    home -> intArrayOf(0x404ADE80, 0x004ADE80)
-                    district -> intArrayOf(0x40FFC66D, 0x00FFC66D)
-                    stateChange || airport || spot -> intArrayOf(0x40C084FC, 0x00C084FC)
-                    else -> intArrayOf(0x4035E0C4, 0x0035E0C4)
+                when {
+                    home -> colors = intArrayOf(0x00000000, 0x00000000)
+                    district -> colors = intArrayOf(0x40FFC66D, 0x00FFC66D)
+                    stateChange || airport || spot -> colors = intArrayOf(0x40C084FC, 0x00C084FC)
+                    else -> colors = intArrayOf(0x4035E0C4, 0x0035E0C4)
                 }
                 gradientRadius = dp(340).toFloat()
             }
@@ -1261,7 +1128,7 @@ class PlaceBanner(context: Context) {
         content.addView(TextView(ctx).apply {
             text = "CARX"
             setTextColor(when {
-                home -> 0x804ADE80.toInt()
+                home -> 0xCC8686AC.toInt()
                 district -> 0x80FFC66D.toInt()
                 stateChange || airport || spot -> 0x80C084FC.toInt()
                 else -> 0x8035E0C4.toInt()
@@ -1290,10 +1157,10 @@ class PlaceBanner(context: Context) {
             TextView(ctx).apply {
                 text = ch.toString()
                 textSize = nameSize
-                setTextColor(Color.WHITE)
+                setTextColor(if (home) 0xFFFFFFFF.toInt() else Color.WHITE)
                 typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
                 letterSpacing = 0.05f
-                setShadowLayer(22f, 0f, 0f, accent)
+                setShadowLayer(22f, 0f, 0f, if (home) 0 else accent)
                 alpha = 0f
                 translationY = -dp(36).toFloat()
             }.also { row.addView(it) }
@@ -1314,7 +1181,7 @@ class PlaceBanner(context: Context) {
         val subView = TextView(ctx).apply {
             text = sub
             setTextColor(when {
-                home -> 0xFFDFFFE9.toInt()
+                home -> 0xFFDDDDEE.toInt()
                 stateChange || airport || spot -> 0xFFF3E8FF.toInt()
                 else -> 0xFFD6FFF7.toInt()
             })

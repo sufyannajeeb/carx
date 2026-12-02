@@ -149,11 +149,13 @@ class MainActivity : Activity() {
     /** Sidebar pages in visit order, so the physical Back button can walk back. */
     private val pageHistory = mutableListOf(0)
 
-    /** True between onStart and onStop — a real app-open, not a dialog resume. */
-    private var foregroundEntry = false
-
-    /** Set when the video was just launched so returning from it does not replay. */
-    private var skipVideoOnNextResume = false
+    /**
+     * The welcome video is checked only once for a fresh activity launch.
+     * Returning from the reverse camera or another app resumes this same
+     * activity, so no video is replayed. A full close + reopen creates a new
+     * activity (and the flag is set again).
+     */
+    private var welcomeDueThisLaunch = false
 
     /** Unregisters the Android 16 predictive-Back callback when the activity dies. */
     private var unregisterBack: (() -> Unit)? = null
@@ -224,7 +226,7 @@ class MainActivity : Activity() {
         gauge?.speedKmh = DriveState.speedKmh
         compass?.azimuth = azimuthDeg
         clockValue?.setIfChanged(
-            SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+            SimpleDateFormat("h:mm:ss a", Locale.US).format(Date())
         )
 
         altitudeValue?.setIfChanged(
@@ -391,6 +393,10 @@ class MainActivity : Activity() {
         // system never delivers BOOT_COMPLETED to us.
         if (!Prefs.sp(this).contains("boot_count_seen")) recordBootCount(this)
 
+        // A null savedInstanceState means this is a fresh app open. An activity
+        // recreated by the system after a kill must not replay the video.
+        welcomeDueThisLaunch = b == null
+
         applyHomeAlias()
         buildNav()
         pageHistory.clear()
@@ -420,31 +426,18 @@ class MainActivity : Activity() {
         DriveState.dashboardVisible = true
         // The driver has come back, so auto-opening is allowed again.
         DriveState.userLeftApp = false
-        // Play the welcome video whenever the app comes to the foreground. The
-        // saved repeat interval decides whether it is actually due, and the skip
-        // flag stops the return from the video itself from starting it again.
-        if (foregroundEntry && !skipVideoOnNextResume) {
-            skipVideoOnNextResume = welcomeOnDashboardOpen(this, firstOpen = true)
-        } else {
-            skipVideoOnNextResume = false
+        // Play the welcome video only for a fresh app launch. Returning from the
+        // reverse camera / HOME / another app just reuses this activity.
+        if (welcomeDueThisLaunch) {
+            welcomeDueThisLaunch = false
+            welcomeOnDashboardOpen(this, firstOpen = true)
         }
-        foregroundEntry = false
         select(selected)
         // Opening the app clears a one-time × dismissal of the mini dashboard.
         startServiceSafely(Intent(this, TripService::class.java).putExtra("mini_reopen", true))
         registerSensors()
         ui.removeCallbacks(ticker)
         ui.post(ticker)
-    }
-
-    override fun onStart() {
-        super.onStart()
-        foregroundEntry = true
-    }
-
-    override fun onStop() {
-        foregroundEntry = false
-        super.onStop()
     }
 
     override fun onPause() {
@@ -910,7 +903,7 @@ class MainActivity : Activity() {
         }
         tile.addView(valueRow)
 
-        parent.addView(tile, LinearLayout.LayoutParams(0, MATCH_PARENT, weight).apply {
+        parent.addView(tile, LinearLayout.LayoutParams(0, WRAP_CONTENT, weight).apply {
             marginEnd = dp(if (compact) 7 else 12)
         })
         return value
@@ -976,13 +969,14 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         })
         clockValue = TextView(this).apply {
-            text = "00:00:00"
+            text = "0:00:00 AM"
             gravity = Gravity.END
             setTextColor(C_TEAL)
             textSize = if (shortScreen) 20f else 26f
             letterSpacing = 0.04f
             typeface = Typeface.MONOSPACE
             setPadding(0, dp(1), 0, 0)
+            maxLines = 1
         }
         clockBlock.addView(clockValue)
 
@@ -1033,12 +1027,11 @@ class MainActivity : Activity() {
         val stats = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-        altitudeValue = statTile(stats, "ALTITUDE", "—", "m", 0.9f)
-        distanceValue = statTile(stats, "DISTANCE", "0.0", "km", 1f)
-        durationValue = statTile(stats, "DRIVING TIME", "0 min", "", 1.15f)
-        avgValue = statTile(stats, "AVERAGE", "0", "km/h", 1f)
-        val statsHeight = if (shortScreen) dp(96) else dp(110)
-        root.addView(stats, LinearLayout.LayoutParams(MATCH_PARENT, statsHeight).apply {
+        altitudeValue = statTile(stats, "ALTITUDE", "—", "m", 0.9f, compact = true)
+        distanceValue = statTile(stats, "DISTANCE", "0.0", "km", 1f, compact = true)
+        durationValue = statTile(stats, "DRIVING TIME", "0 min", "", 1.15f, compact = true)
+        avgValue = statTile(stats, "AVERAGE", "0", "km/h", 1f, compact = true)
+        root.addView(stats, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
             topMargin = dp(8)
         })
 
@@ -1368,7 +1361,7 @@ class MainActivity : Activity() {
             )
             home.addView(settingRow(
                 "Distance to home",
-                "A full-screen green welcome appears as soon as you are within 10 m of home, from any direction.",
+                "A full-screen #272757 / #8686AC welcome appears as soon as you are within 10 m of home, from any direction.",
                 TextView(this).apply {
                     homeDistanceValue = this
                     text = "—"
@@ -1629,20 +1622,15 @@ class MainActivity : Activity() {
 
             val bannerPreview = card(
                 "HOME BANNER PREVIEW",
-                "Preview the home banners by hand. Every banner stays for 10 seconds; " +
+                "Preview the full-screen home arrival banner. It stays for 10 seconds; " +
                         "double-tap it to open carx."
             )
-            val currentStyle = HomeBannerCycle.next(this)
-            val latestStyle = HomeBannerCycle.latest(this)
             bannerPreview.addView(infoText(
-                "Current = next arrival banner: ${currentStyle.name}. " +
-                        "Latest = last arrival banner: ${latestStyle.name}."
+                "Full-screen #272757 → #8686AC gradient: \"REACHED HOME\" fades into the idle reminder " +
+                        "with today's distance and driving time."
             ))
-            addButton(bannerPreview, "Preview current banner (${currentStyle.name})", primary = true) {
+            addButton(bannerPreview, "Preview home arrival banner", primary = true) {
                 previewBanner { PlaceBanner(this).previewCurrentHome() }
-            }
-            addButton(bannerPreview, "Preview latest banner (${latestStyle.name})") {
-                previewBanner { PlaceBanner(this).previewLatestHome() }
             }
             addCard(list, bannerPreview)
 
