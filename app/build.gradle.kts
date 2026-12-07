@@ -14,8 +14,8 @@ android {
         // Android 6.0+ so it also installs on older car head units.
         minSdk = 23
         targetSdk = 36
-        versionCode = 22
-        versionName = "1.21"
+        versionCode = 23
+        versionName = "1.22"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

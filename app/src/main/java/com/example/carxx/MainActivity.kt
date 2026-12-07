@@ -10,10 +10,7 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
+
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -163,7 +160,6 @@ class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
     private var gauge: SpeedGaugeView? = null
     private var compass: CompassView? = null
-    private var azimuthDeg = 0f
 
     private var altitudeValue: TextView? = null
     private var distanceValue: TextView? = null
@@ -190,30 +186,6 @@ class MainActivity : Activity() {
     private var mileagePendingValue: TextView? = null
     private var lastSavedResult: String? = null
 
-    private val sensorManager by lazy { getSystemService(SensorManager::class.java) }
-    private var accelValues: FloatArray? = null
-    private var magValues: FloatArray? = null
-
-    private val sensorListener = object : SensorEventListener {
-        override fun onSensorChanged(event: SensorEvent) {
-            when (event.sensor.type) {
-                Sensor.TYPE_ACCELEROMETER -> accelValues = event.values.clone()
-                Sensor.TYPE_MAGNETIC_FIELD -> magValues = event.values.clone()
-            }
-            val a = accelValues ?: return
-            val m = magValues ?: return
-            val r = FloatArray(9)
-            val i = FloatArray(9)
-            if (SensorManager.getRotationMatrix(r, i, a, m)) {
-                val o = FloatArray(3)
-                SensorManager.getOrientation(r, o)
-                azimuthDeg = ((Math.toDegrees(o[0].toDouble()) + 360.0) % 360.0).toFloat()
-                compass?.azimuth = azimuthDeg
-            }
-        }
-
-        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) { }
-    }
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -224,7 +196,8 @@ class MainActivity : Activity() {
 
     private fun updateLiveViews() {
         gauge?.speedKmh = DriveState.speedKmh
-        compass?.azimuth = azimuthDeg
+        // Compass follows GPS movement direction (no magnetometer required).
+        compass?.azimuth = DriveState.bearingDeg
         clockValue?.setIfChanged(
             SimpleDateFormat("h:mm:ss a", Locale.US).format(Date())
         )
@@ -435,7 +408,6 @@ class MainActivity : Activity() {
         select(selected)
         // Opening the app clears a one-time × dismissal of the mini dashboard.
         startServiceSafely(Intent(this, TripService::class.java).putExtra("mini_reopen", true))
-        registerSensors()
         ui.removeCallbacks(ticker)
         ui.post(ticker)
     }
@@ -443,7 +415,6 @@ class MainActivity : Activity() {
     override fun onPause() {
         DriveState.dashboardVisible = false
         ui.removeCallbacks(ticker)
-        try { sensorManager.unregisterListener(sensorListener) } catch (_: Exception) { }
         super.onPause()
     }
 
@@ -452,16 +423,6 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    private fun registerSensors() {
-        try {
-            sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
-                sensorManager.registerListener(sensorListener, it, SensorManager.SENSOR_DELAY_UI)
-            }
-            sensorManager.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)?.let {
-                sensorManager.registerListener(sensorListener, it, SensorManager.SENSOR_DELAY_UI)
-            }
-        } catch (_: Exception) { }
-    }
 
     // ---------- Header ----------
     private fun buildHeader(): View {

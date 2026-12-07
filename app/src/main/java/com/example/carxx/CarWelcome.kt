@@ -1547,6 +1547,12 @@ class TripService : Service() {
             tripKm += distance / 1000.0
             tripSeconds += dt
         }
+        // Compass heading comes from GPS movement direction. Prefer the location's
+        // own bearing when moving; otherwise compute it from the last two fixes.
+        // Keep the previous bearing while stopped so the compass doesn't jump to 0.
+        val computedBearing = if (lastFixElapsed > 0 && distance >= 3.0) {
+            bearingDegrees(lastLat, lastLng, loc.latitude, loc.longitude).toFloat()
+        } else null
         lastFixElapsed = nowElapsed
         lastLat = loc.latitude
         lastLng = loc.longitude
@@ -1556,7 +1562,14 @@ class TripService : Service() {
         DriveState.lat = loc.latitude
         DriveState.lng = loc.longitude
         DriveState.accuracyM = if (loc.hasAccuracy()) loc.accuracy else 0f
-        DriveState.bearingDeg = if (loc.hasBearing()) loc.bearing else 0f
+        val gpsBearing = when {
+            loc.hasBearing() && movingNow -> ((loc.bearing % 360f) + 360f) % 360f
+            computedBearing != null && movingNow -> computedBearing
+            else -> null
+        }
+        if (gpsBearing != null) {
+            DriveState.bearingDeg = ((gpsBearing % 360f) + 360f) % 360f
+        }
         DriveState.hasFix = true
         DriveState.lastFixAt = System.currentTimeMillis()
         DriveState.tripKm = tripKm
