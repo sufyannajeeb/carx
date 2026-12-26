@@ -2,6 +2,7 @@ package com.example.carxx
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Intent
 import android.content.SharedPreferences
@@ -42,6 +43,7 @@ import android.widget.TextView
 import android.widget.Toast
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -73,10 +75,99 @@ val APP_THEMES = listOf(
     AppTheme("purple", "Purple", 0xFF100A1A.toInt(), 0xFF1A1028.toInt(), 0xFF0A0612.toInt(), 0xFF24183A.toInt(), 0xFF1A122B.toInt(), 0xFF3D2A5C.toInt(), 0xFFC084FC.toInt(), 0xFF6366F1.toInt(), 0xFFF4ECFF.toInt(), 0xFFB39DCC.toInt(), 0xFF160F22.toInt(), 0xFF3D2A5C.toInt()),
     AppTheme("green", "Emerald", 0xFF06140E.toInt(), 0xFF0A2017.toInt(), 0xFF040D0A.toInt(), 0xFF112C22.toInt(), 0xFF0C2019.toInt(), 0xFF245040.toInt(), 0xFF34D399.toInt(), 0xFF22C55E.toInt(), 0xFFE9FFF6.toInt(), 0xFF8FC7AE.toInt(), 0xFF091912.toInt(), 0xFF245040.toInt()),
     AppTheme("rose", "Rose", 0xFF1A0A10.toInt(), 0xFF281017.toInt(), 0xFF12070B.toInt(), 0xFF331824.toInt(), 0xFF26121B.toInt(), 0xFF5C2A40.toInt(), 0xFFFB7185.toInt(), 0xFFF43F5E.toInt(), 0xFFFFF0F4.toInt(), 0xFFD0A0AE.toInt(), 0xFF1E0E16.toInt(), 0xFF5C2A40.toInt()),
-    AppTheme("mono", "Black & Grey", 0xFF000000.toInt(), 0xFF0A0A0A.toInt(), 0xFF000000.toInt(), 0xFF161616.toInt(), 0xFF0D0D0D.toInt(), 0xFF3A3A3A.toInt(), 0xFFC8C8C8.toInt(), 0xFF8A8A8A.toInt(), 0xFFF2F2F2.toInt(), 0xFF9E9E9E.toInt(), 0xFF121212.toInt(), 0xFF3A3A3A.toInt())
+    AppTheme("mono", "Black & Grey", 0xFF000000.toInt(), 0xFF0A0A0A.toInt(), 0xFF000000.toInt(), 0xFF161616.toInt(), 0xFF0D0D0D.toInt(), 0xFF3A3A3A.toInt(), 0xFFC8C8C8.toInt(), 0xFF8A8A8A.toInt(), 0xFFF2F2F2.toInt(), 0xFF9E9E9E.toInt(), 0xFF121212.toInt(), 0xFF3A3A3A.toInt()),
+    AppTheme("night", "Night (Auto 7 PM)", 0xFF03050D.toInt(), 0xFF0A1024.toInt(), 0xFF02040A.toInt(), 0xFF101830.toInt(), 0xFF0A1020.toInt(), 0xFF263258.toInt(), 0xFFA5B4FC.toInt(), 0xFF7DD3FC.toInt(), 0xFFE8EEFF.toInt(), 0xFF8E9EC6.toInt(), 0xFF070C1B.toInt(), 0xFF2B3A66.toInt())
 )
 
+private var liveMainActivity: MainActivity? = null
 private var currentTheme: AppTheme = APP_THEMES[0]
+
+const val PREF_AUTO_NIGHT_THEME = "auto_night_theme"
+const val PREF_THEME_BEFORE_NIGHT = "theme_before_night"
+const val PREF_EVENING_BANNER_DAY = "evening_banner_day"
+const val PREF_AUTO_NIGHT_APPLIED = "auto_night_applied_period"
+const val NIGHT_THEME_KEY = "night"
+private const val EVENING_START_HOUR = 19
+private const val MORNING_START_HOUR = 6
+
+/**
+ * Identifies the current 7 PM -> 6 AM night block (by its evening date) or the
+ * current daytime period. Auto-night only acts when this value changes, so a
+ * theme chosen by the driver is never overwritten on HOME / app resume.
+ */
+fun autoNightPeriodKey(now: Calendar = Calendar.getInstance()): String {
+    val hour = now.get(Calendar.HOUR_OF_DAY)
+    val dayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now.time)
+    if (hour >= EVENING_START_HOUR) return "night:$dayKey"
+    if (hour < MORNING_START_HOUR) {
+        val evening = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
+        return "night:" + SimpleDateFormat("yyyy-MM-dd", Locale.US).format(evening.time)
+    }
+    return "day:$dayKey"
+}
+
+fun isAutoNightThemeEnabled(c: android.content.Context): Boolean =
+    Prefs.sp(c).getBoolean(PREF_AUTO_NIGHT_THEME, true)
+
+/**
+ * At 7 PM switches to the deep Night theme and shows the evening banner once
+ * that day; at 6 AM restores whatever theme the driver had chosen before.
+ * Called by the service, keep-alive alarm and dashboard so it works whether or
+ * not carx is open when the clock crosses 19:00.
+ */
+fun checkEveningTheme(c: android.content.Context, showBanner: Boolean = true): Boolean {
+    if (!isAutoNightThemeEnabled(c)) return false
+    val now = Calendar.getInstance()
+    val hour = now.get(Calendar.HOUR_OF_DAY)
+    val dayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now.time)
+    val period = autoNightPeriodKey(now)
+    val sp = Prefs.sp(c)
+    val applied = sp.getString(PREF_AUTO_NIGHT_APPLIED, "") ?: ""
+    val current = sp.getString(PREF_THEME, "teal") ?: "teal"
+    val nightHours = period.startsWith("night:")
+
+    if (nightHours) {
+        // Only switch once when the 7 PM window begins. A theme the driver picks
+        // later is kept until the next 7 PM / 6 AM boundary.
+        if (applied != period) {
+            if (current != NIGHT_THEME_KEY) {
+                sp.edit()
+                    .putString(PREF_THEME_BEFORE_NIGHT, current)
+                    .putString(PREF_THEME, NIGHT_THEME_KEY)
+                    .putString(PREF_AUTO_NIGHT_APPLIED, period)
+                    .apply()
+                applyAppTheme(c)
+                liveMainActivity?.refreshTheme()
+                logEvent(c, "7 PM NIGHT THEME ON")
+            } else {
+                sp.edit().putString(PREF_AUTO_NIGHT_APPLIED, period).apply()
+            }
+        }
+        if (showBanner && hour in EVENING_START_HOUR..(EVENING_START_HOUR + 1) &&
+            sp.getString(PREF_EVENING_BANNER_DAY, "") != dayKey
+        ) {
+            val shown = PlaceBanner(c).showEveningTheme()
+            if (shown) sp.edit().putString(PREF_EVENING_BANNER_DAY, dayKey).apply()
+            return shown
+        }
+        return false
+    }
+
+    // Daytime: restore the saved theme only when leaving a night period.
+    if (current == NIGHT_THEME_KEY && applied.startsWith("night:")) {
+        val restore = sp.getString(PREF_THEME_BEFORE_NIGHT, "teal") ?: "teal"
+        sp.edit()
+            .putString(PREF_THEME, restore)
+            .putString(PREF_AUTO_NIGHT_APPLIED, period)
+            .apply()
+        applyAppTheme(c)
+        liveMainActivity?.refreshTheme()
+        logEvent(c, "MORNING THEME RESTORED ($restore)")
+    } else if (applied != period) {
+        sp.edit().putString(PREF_AUTO_NIGHT_APPLIED, period).apply()
+    }
+    return false
+}
 
 private var C_BG_TOP = currentTheme.bgTop
 private var C_BG_MID = currentTheme.bgMid
@@ -154,12 +245,29 @@ class MainActivity : Activity() {
      */
     private var welcomeDueThisLaunch = false
 
+    /** Set when a boot/wake auto-open reuses this activity instead of recreating it. */
+    private var welcomeDueFromWake = false
+
+    /** Starts the video only after the dashboard has been built and drawn. */
+    private var pendingWelcome: (() -> Unit)? = null
+    private val welcomeStarter = Runnable {
+        val start = pendingWelcome
+        pendingWelcome = null
+        start?.invoke()
+    }
+
     /** Unregisters the Android 16 predictive-Back callback when the activity dies. */
     private var unregisterBack: (() -> Unit)? = null
 
     private val ui = Handler(Looper.getMainLooper())
     private var gauge: SpeedGaugeView? = null
     private var compass: CompassView? = null
+    private var mediaCard: NowPlayingCard? = null
+
+    private val mediaRefresh: () -> Unit = {
+        mediaCard?.let { it.update(CarxMedia.snapshot(this)) }
+        Unit
+    }
 
     private var altitudeValue: TextView? = null
     private var distanceValue: TextView? = null
@@ -198,6 +306,7 @@ class MainActivity : Activity() {
         gauge?.speedKmh = DriveState.speedKmh
         // Compass follows GPS movement direction (no magnetometer required).
         compass?.azimuth = DriveState.bearingDeg
+        mediaCard?.update(CarxMedia.snapshot(this))
         clockValue?.setIfChanged(
             SimpleDateFormat("h:mm:ss a", Locale.US).format(Date())
         )
@@ -316,6 +425,17 @@ class MainActivity : Activity() {
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        liveMainActivity = this
+        if (isHomeIntent(intent) && isCarxLauncherModeEnabled(this) && DriveState.dashboardWasShownThisProcess) {
+            launchRealSystemHome(this)
+            finish()
+            return
+        }
+        val homeBootLaunch = isHomeIntent(intent) && isCarxLauncherModeEnabled(this) && b == null
+        val autoWakeIntent = intent?.getBooleanExtra(EXTRA_AUTO_WAKE, false) == true
+        if (homeBootLaunch || autoWakeIntent) {
+            markAutoLaunch(this, if (homeBootLaunch) "HOME BOOT" else "AUTO WAKE")
+        }
         unregisterBack = registerCarxBack { handleBack() }
         applyAppTheme(this)
         window.statusBarColor = Color.TRANSPARENT
@@ -369,6 +489,13 @@ class MainActivity : Activity() {
         // A null savedInstanceState means this is a fresh app open. An activity
         // recreated by the system after a kill must not replay the video.
         welcomeDueThisLaunch = b == null
+        welcomeDueFromWake = autoWakeIntent || homeBootLaunch
+
+        // Show the last known place immediately on auto-launch instead of
+        // "SEARCHING..." while the head unit's GPS chip acquires satellites.
+        DriveState.restoreCachedFix(this)?.let { cached ->
+            logEvent(this, "GPS cached fix restored (${((System.currentTimeMillis() - cached.time) / 1000L).coerceAtLeast(0L)}s old)")
+        }
 
         applyHomeAlias()
         buildNav()
@@ -381,7 +508,7 @@ class MainActivity : Activity() {
      * A palette change has to reach every view, not only the page body: the header
      * and the sidebar are built from color snapshots, so they are rebuilt here too.
      */
-    private fun refreshTheme() {
+    internal fun refreshTheme() {
         val root = rootView ?: return
         root.background = GradientDrawable(
             GradientDrawable.Orientation.TL_BR,
@@ -393,32 +520,77 @@ class MainActivity : Activity() {
         select(selected)
     }
 
+    /**
+     * A boot/wake launch uses CLEAR_TOP + SINGLE_TOP. If MainActivity is already
+     * alive, Android calls this instead of onCreate(), so flag the video here.
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (isHomeIntent(intent) && isCarxLauncherModeEnabled(this)) {
+            if (DriveState.dashboardWasShownThisProcess) {
+                // HOME button pressed while carx is the launcher: hand off to real system launcher.
+                launchRealSystemHome(this)
+                return
+            }
+            // Fresh HOME launch (boot) - treat as auto wake.
+            markAutoLaunch(this, "HOME BOOT")
+            welcomeDueFromWake = true
+            return
+        }
+        if (intent.getBooleanExtra(EXTRA_AUTO_WAKE, false)) {
+            markAutoLaunch(this, "AUTO WAKE")
+            welcomeDueFromWake = true
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         if (!::content.isInitialized) return
+        checkEveningTheme(this)
         DriveState.dashboardVisible = true
+        DriveState.dashboardWasShownThisProcess = true
+        markDashboardForeground(this)
+        scheduleDisplayWakeCheck(this, 20_000L)
         // The driver has come back, so auto-opening is allowed again.
         DriveState.userLeftApp = false
-        // Play the welcome video only for a fresh app launch. Returning from the
-        // reverse camera / HOME / another app just reuses this activity.
-        if (welcomeDueThisLaunch) {
-            welcomeDueThisLaunch = false
-            welcomeOnDashboardOpen(this, firstOpen = true)
-        }
+        // Build the dashboard, start GPS and draw the live UI first. The welcome
+        // video is then played over the ready dashboard and returns to it after 5 s.
         select(selected)
-        // Opening the app clears a one-time × dismissal of the mini dashboard.
         startServiceSafely(Intent(this, TripService::class.java).putExtra("mini_reopen", true))
+        CarxMedia.addListener(mediaRefresh)
+        CarxMedia.refreshIfNeeded(this)
         ui.removeCallbacks(ticker)
         ui.post(ticker)
+
+        // Play the welcome video only for a fresh app launch. Returning from the
+        // reverse camera / HOME / another app just reuses this activity.
+        if (welcomeDueFromWake) {
+            welcomeDueFromWake = false
+            welcomeDueThisLaunch = false
+            pendingWelcome = { welcomeOnAutoWake(this) }
+        } else if (welcomeDueThisLaunch) {
+            welcomeDueThisLaunch = false
+            pendingWelcome = { welcomeOnDashboardOpen(this, firstOpen = true) }
+        }
+        pendingWelcome?.let {
+            ui.removeCallbacks(welcomeStarter)
+            ui.postDelayed(welcomeStarter, 700L)
+        }
     }
 
     override fun onPause() {
         DriveState.dashboardVisible = false
+        markDashboardBackground(this)
+        ui.removeCallbacks(welcomeStarter)
+        pendingWelcome = null
+        CarxMedia.removeListener(mediaRefresh)
         ui.removeCallbacks(ticker)
         super.onPause()
     }
 
     override fun onDestroy() {
+        if (liveMainActivity === this) liveMainActivity = null
         unregisterBack?.invoke()
         super.onDestroy()
     }
@@ -549,6 +721,7 @@ class MainActivity : Activity() {
 
         gauge = null
         compass = null
+        mediaCard = null
         altitudeValue = null
         distanceValue = null
         durationValue = null
@@ -996,6 +1169,19 @@ class MainActivity : Activity() {
             topMargin = dp(8)
         })
 
+        // ---- now playing / music transport controls ----
+        mediaCard = NowPlayingCard(
+            this,
+            MediaPalette(
+                C_CARD_TOP, C_CARD_BOTTOM, C_CARD_STROKE,
+                C_TEAL, C_BLUE, C_TEXT, C_MUTED
+            ),
+            onOpenAccess = { CarxMedia.openAccessSettings(this) }
+        )
+        root.addView(mediaCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            topMargin = dp(8)
+        })
+
         // ---- status + reset ----
         val footer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1020,13 +1206,32 @@ class MainActivity : Activity() {
         footerTexts.addView(tripWindowValue)
         footer.addView(footerTexts, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
 
-        val reset = button("Reset trip") { resetTrip() }.apply {
+        val reset = button("Reset trip") {
+            confirmAction("Reset trip", "Are you sure you want to reset?", "Reset") {
+                resetTrip()
+            }
+        }.apply {
             textSize = 13f
             minimumHeight = dp(38)
             minHeight = dp(38)
-            setPadding(dp(14), dp(6), dp(14), dp(6))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
         }
         footer.addView(reset, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+
+        val endTrip = button("End trip") {
+            confirmAction("End trip", "Show the destination summary banner now?", "End trip") {
+                endTrip()
+            }
+        }.apply {
+            textSize = 13f
+            minimumHeight = dp(38)
+            minHeight = dp(38)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+        footer.addView(endTrip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            marginStart = dp(8)
+        })
+
         root.addView(footer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
             topMargin = dp(6)
         })
@@ -1036,6 +1241,7 @@ class MainActivity : Activity() {
 
     private fun resetTrip() {
         DriveState.resetTrip()
+        clearTripPlaces(this)
         Prefs.sp(this).edit()
             .putLong("trip_m", 0L)
             .putLong("trip_sec", 0L)
@@ -1046,6 +1252,29 @@ class MainActivity : Activity() {
         } catch (_: Exception) { }
         toast("Trip reset")
         select(0)
+    }
+
+    /** Shared confirmation for destructive trip actions. */
+    private fun confirmAction(
+        title: String,
+        message: String,
+        positive: String,
+        onConfirm: () -> Unit
+    ) {
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton(positive) { dialog, _ ->
+                onConfirm()
+                dialog.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** End trip is the only manual action that says REACHED DESTINATION. */
+    private fun endTrip() {
+        previewBanner { PlaceBanner(this).showEndTrip() }
     }
 
 
@@ -1399,7 +1628,7 @@ class MainActivity : Activity() {
         return page { list ->
             val video = card(
                 "WELCOME VIDEO",
-                "Plays when you open carx, and at most once per chosen interval."
+                "Plays on app open and auto launch, at most once per chosen interval."
             )
             video.addView(
                 settingRow(
@@ -1416,8 +1645,9 @@ class MainActivity : Activity() {
                 topMargin = dp(6)
             })
             video.addView(infoText(
-                "Choose “Every time” to play whenever carx opens. " +
-                        "Preview always plays. Reset timer allows the next app open to play it."
+                "After the video plays, the next app open or auto launch waits this long. " +
+                        "Choose “Every time” to play on every launch. Preview always plays. " +
+                        "Reset timer allows the next launch to play it."
             ))
             video.addView(divider())
             video.addView(label("SELECTED VIDEO"))
@@ -1521,6 +1751,60 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Dropdown for the overspeed alert limit. */
+    private fun speedLimitSpinner(sp: SharedPreferences): Spinner {
+        val current = savedSpeedLimitKmh(this)
+        val index = SPEED_LIMIT_OPTIONS.indexOf(current).coerceAtLeast(0)
+        val labels = SPEED_LIMIT_OPTIONS.map { "$it km/h" }
+        val adapter = object : ArrayAdapter<String>(
+            this,
+            android.R.layout.simple_spinner_item,
+            labels
+        ) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = super.getView(position, convertView, parent) as TextView
+                tv.setTextColor(C_TEXT)
+                tv.textSize = 15f
+                tv.setPadding(dp(14), dp(10), dp(14), dp(10))
+                return tv
+            }
+
+            override fun getDropDownView(
+                position: Int,
+                convertView: View?,
+                parent: ViewGroup
+            ): View {
+                val tv = super.getDropDownView(position, convertView, parent) as TextView
+                tv.setTextColor(C_TEXT)
+                tv.textSize = 15f
+                tv.setPadding(dp(18), dp(12), dp(18), dp(12))
+                return tv
+            }
+        }
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+
+        return Spinner(this).apply {
+            this.adapter = adapter
+            setSelection(index)
+            background = rounded(C_INPUT, 14, C_INPUT_STROKE)
+            setPopupBackgroundDrawable(rounded(C_INPUT, 14, C_INPUT_STROKE))
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?,
+                    view: View?,
+                    position: Int,
+                    id: Long
+                ) {
+                    sp.edit()
+                        .putInt(PREF_SPEED_LIMIT_KMH, SPEED_LIMIT_OPTIONS[position])
+                        .apply()
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) { }
+            }
+        }
+    }
+
     private fun pickVideo() {
         startActivityForResult(
             Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -1556,6 +1840,17 @@ class MainActivity : Activity() {
                 statusPill(Settings.canDrawOverlays(this@MainActivity))
             ))
             addButton(setup, "Allow display over other apps") { openOverlaySettings() }
+
+            setup.addView(divider())
+            setup.addView(settingRow(
+                "Music control access",
+                "Lets the dashboard show the current song and skip / pause / resume playback.",
+                statusPill(CarxMedia.isAccessEnabled(this@MainActivity))
+            ))
+            addButton(setup, "Enable music control access") {
+                CarxMedia.openAccessSettings(this@MainActivity)
+            }
+
             addButton(setup, "Preview town welcome (1 km arrival)") {
                 previewBanner {
                     val city = DriveState.currentCity
@@ -1579,19 +1874,92 @@ class MainActivity : Activity() {
             ))
             addButton(setup, "Disable battery optimization") { requestIgnoreBattery() }
 
+            setup.addView(divider())
+            setup.addView(settingRow(
+                "Background service",
+                "Keeps GPS and wake detection alive. Use “Restart background service” below if this shows SETUP.",
+                statusPill(DriveState.serviceRunning)
+            ))
+
             addCard(list, setup)
 
             val bannerPreview = card(
-                "HOME BANNER PREVIEW",
-                "Preview the full-screen home arrival banner. It stays for 10 seconds; " +
-                        "double-tap it to open carx."
+                "DESTINATION & SAFETY PREVIEWS",
+                "Previews use the same full-screen overlays as real events. Arrival stays 30 seconds, " +
+                        "overspeed 10 seconds, rest reminder 9 seconds; double-tap to open carx."
             )
             bannerPreview.addView(infoText(
-                "Full-screen #272757 → #8686AC gradient: \"REACHED HOME\" fades into the idle reminder " +
-                        "with today's distance and driving time."
+                "Home arrival: \"REACHED HOME\" → animated route through today's places, ending at HOME " +
+                        "→ today's distance and driving time.\n" +
+                        "End trip (manual button): \"REACHED DESTINATION\" → the same route, ending at DESTINATION.\n" +
+                        "Shifa arrival: \"REACHED SHIFA\" → the same home-style banner, ending at SHIFA."
             ))
-            addButton(bannerPreview, "Preview home arrival banner", primary = true) {
+            addButton(bannerPreview, "Preview home arrival banner") {
                 previewBanner { PlaceBanner(this).previewCurrentHome() }
+            }
+            addButton(bannerPreview, "Preview End trip destination banner", primary = true) {
+                previewBanner { PlaceBanner(this).previewCurrentEndTrip() }
+            }
+            val speedLimit = savedSpeedLimitKmh(this)
+            bannerPreview.addView(label("OVERSPEED LIMIT"))
+            bannerPreview.addView(
+                speedLimitSpinner(Prefs.sp(this)),
+                LinearLayout.LayoutParams(MATCH_PARENT, dp(52)).apply { topMargin = dp(6) }
+            )
+            bannerPreview.addView(infoText(
+                "The red SLOW DOWN alert fires above the chosen limit and resets 5 km/h below it."
+            ))
+            bannerPreview.addView(divider())
+            bannerPreview.addView(label("SPEED CALIBRATION"))
+            val offsetValue = TextView(this).apply {
+                textSize = 15f
+                setTextColor(C_TEAL)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                gravity = Gravity.CENTER
+                minWidth = dp(76)
+            }
+            fun refreshOffset() {
+                val off = savedSpeedOffsetKmh(this@MainActivity).toInt()
+                offsetValue.text = if (off == 0) "0 km/h"
+                else "${if (off > 0) "+" else ""}$off km/h"
+            }
+            refreshOffset()
+            fun stepView(symbol: String, delta: Int): TextView = TextView(this).apply {
+                text = symbol
+                gravity = Gravity.CENTER
+                setTextColor(C_TEXT)
+                textSize = 18f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                background = rounded(C_INPUT, 12, C_INPUT_STROKE)
+                setOnClickListener {
+                    val next = (savedSpeedOffsetKmh(this@MainActivity).toInt() + delta)
+                        .coerceIn(-MAX_SPEED_OFFSET_KMH, MAX_SPEED_OFFSET_KMH)
+                    Prefs.sp(this@MainActivity).edit()
+                        .putInt(PREF_SPEED_OFFSET_KMH, next).apply()
+                    refreshOffset()
+                }
+            }
+            val offsetRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(stepView("−", -1))
+                addView(offsetValue)
+                addView(stepView("+", 1))
+            }
+            bannerPreview.addView(settingRow(
+                "Speed reading adjustment",
+                "If carx shows 7 km/h more than the car, set -7. Applies to the gauge and overspeed alert.",
+                offsetRow
+            ))
+            addButton(bannerPreview, "Preview overspeed alert ($speedLimit km/h)") {
+                previewBanner {
+                    val limit = savedSpeedLimitKmh(this)
+                    PlaceBanner(this).showOverspeed(limit + 12f, limit)
+                }
+            }
+            addButton(bannerPreview, "Preview rest reminder (2 hr)", primary = true) {
+                previewBanner { PlaceBanner(this).showRestReminder(2f) }
             }
             addCard(list, bannerPreview)
 
@@ -1627,7 +1995,13 @@ class MainActivity : Activity() {
                     }
                     isClickable = true
                     setOnClickListener {
-                        Prefs.sp(this@MainActivity).edit().putString(PREF_THEME, t.key).apply()
+                        // Remember the manual choice so auto-night cannot undo it
+                        // until the next 7 PM / 6 AM boundary.
+                        Prefs.sp(this@MainActivity).edit()
+                            .putString(PREF_THEME, t.key)
+                            .putString(PREF_THEME_BEFORE_NIGHT, t.key)
+                            .putString(PREF_AUTO_NIGHT_APPLIED, autoNightPeriodKey())
+                            .apply()
                         applyAppTheme(this@MainActivity)
                         refreshTheme()
                         toast("Theme set: ${t.name}")
@@ -1638,6 +2012,23 @@ class MainActivity : Activity() {
                     bottomMargin = dp(8)
                 })
             }
+            themeCard.addView(divider())
+            themeCard.addView(settingRow(
+                "Auto Night theme at 7 PM",
+                "Switches to the dark Night theme at 7:00 PM with a greeting banner, and restores your theme at 6:00 AM.",
+                toggle(isAutoNightThemeEnabled(this)) { on ->
+                    Prefs.sp(this).edit().putBoolean(PREF_AUTO_NIGHT_THEME, on).apply()
+                    if (on) checkEveningTheme(this, showBanner = false)
+                    else {
+                        val restore = Prefs.sp(this).getString(PREF_THEME_BEFORE_NIGHT, "teal") ?: "teal"
+                        if (Prefs.sp(this).getString(PREF_THEME, "teal") == NIGHT_THEME_KEY) {
+                            Prefs.sp(this).edit().putString(PREF_THEME, restore).apply()
+                            applyAppTheme(this)
+                            refreshTheme()
+                        }
+                    }
+                }
+            ))
             addCard(list, themeCard)
 
             val miniCard = card(
@@ -1680,8 +2071,17 @@ class MainActivity : Activity() {
                 "How carx behaves when the Android system powers on."
             )
             boot.addView(settingRow(
+                "Auto wake after restart",
+                "Opens carx when Android boots or the screen wakes. Your launcher stays unchanged.",
+                toggle(Prefs.sp(this).getBoolean(PREF_AUTO_WAKE_AFTER_RESTART, true)) { on ->
+                    Prefs.sp(this).edit().putBoolean(PREF_AUTO_WAKE_AFTER_RESTART, on).apply()
+                    if (on) startServiceSafely()
+                }
+            ))
+            boot.addView(divider())
+            boot.addView(settingRow(
                 "Open carx automatically after restart",
-                "Shows this dashboard by itself when Android powers on.",
+                "Also open on boot while Auto wake after restart is on.",
                 toggle(Prefs.sp(this).getBoolean("open_on_boot", true)) { on ->
                     Prefs.sp(this).edit().putBoolean("open_on_boot", on).apply()
                 }
@@ -1689,15 +2089,25 @@ class MainActivity : Activity() {
             boot.addView(divider())
             boot.addView(settingRow(
                 "Open when the screen wakes",
-                "Ignition / wake opens the dashboard on head units that only suspend.",
+                "Also open on wake while Auto wake after restart is on.",
                 toggle(Prefs.sp(this).getBoolean("open_on_wake", true)) { on ->
                     Prefs.sp(this).edit().putBoolean("open_on_wake", on).apply()
+                    if (on) startServiceSafely()
                 }
             ))
             boot.addView(divider())
             boot.addView(settingRow(
-                "Use carx as the home screen",
-                "Reliable auto-start, but Home will always return here. Turn off to leave with Home.",
+                "Gentle auto-start (stable mode)",
+                "Turns off repeating wake / keep-alive alarms and GPS re-arming. Use this if the head unit becomes unstable on boot; carx still opens normally when you tap it.",
+                toggle(Prefs.sp(this).getBoolean(PREF_GENTLE_AUTOSTART, false)) { on ->
+                    Prefs.sp(this).edit().putBoolean(PREF_GENTLE_AUTOSTART, on).apply()
+                    if (on) startServiceSafely()
+                }
+            ))
+            boot.addView(divider())
+            boot.addView(settingRow(
+                "Use carx as the home screen (reliable auto-start)",
+                "Boot launches carx as HOME. Pressing HOME while carx is open returns to the system launcher.",
                 toggle(homeAliasEnabled()) { on -> setHomeAlias(on) }
             ))
             if (!Settings.canDrawOverlays(this)) {
@@ -1718,7 +2128,8 @@ class MainActivity : Activity() {
             boot.addView(divider())
             boot.addView(infoText(
                 "• Starts the GPS service automatically on boot.\n" +
-                        "• Opens the dashboard again several times after boot if the launcher is slow.\n" +
+                        "• Opens the dashboard on boot and screen wake without changing the launcher.\n" +
+                        "• Retries a few times after boot if the system is still busy.\n" +
                         "• Shows an amber “You have entered <district> District” splash at a district border.\n" +
                         "• Shows a teal “Welcome to <town>” splash when you reach a town (about 1 km).\n" +
                         "• Plays the welcome video when carx opens (not directly on reboot).\n" +
@@ -1734,10 +2145,9 @@ class MainActivity : Activity() {
                 }
             }
             boot.addView(infoText(
-                "Open the app once after installing and restart the unit. If the head unit " +
-                        "shows another launcher when it powers on, switch on “Use carx as the home " +
-                        "screen” above — that is the only 100% reliable auto-start. Some units " +
-                        "also need “Auto start” or “Startup manager” allowed in device settings."
+                "Open the app once after installing and allow “Display over other apps”. " +
+                        "Auto wake after restart opens the dashboard without changing your home screen. " +
+                        "Some head units also need “Auto start” or “Startup manager” allowed in device settings."
             ))
             boot.addView(divider())
             boot.addView(infoText(

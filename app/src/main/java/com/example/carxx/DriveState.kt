@@ -31,6 +31,9 @@ object DriveState {
     /** True while MainActivity is on screen; used to avoid re-opening it. */
     @Volatile var dashboardVisible = false
 
+    /** True once carx dashboard has been shown in this process (used by HOME-launcher handoff). */
+    @Volatile var dashboardWasShownThisProcess = false
+
     /** True while the full-screen welcome video owns the screen. */
     @Volatile var welcomeVisible = false
 

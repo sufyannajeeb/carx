@@ -18,6 +18,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import android.util.TypedValue
 import android.os.SystemClock
@@ -43,6 +44,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 // ---------- Settings storage ----------
 object Prefs {
@@ -88,6 +90,8 @@ val WELCOME_INTERVALS = listOf(
     1440 to "24 hours"
 )
 const val DEFAULT_WELCOME_INTERVAL_MIN = 480
+
+/** Welcome video plays to its full length, then returns to the carx dashboard. */
 
 /**
  * How long after switching the unit on the startup video is still considered due.
@@ -209,7 +213,7 @@ fun launchWelcome(
     force: Boolean = false,
     requireBootToggle: Boolean = false,
     requireAppOpenToggle: Boolean = false
-) {
+): Boolean {
     val sp = Prefs.sp(c)
     val allowed = when {
         requireAppOpenToggle -> sp.getBoolean("video_on_open", true)
@@ -218,11 +222,11 @@ fun launchWelcome(
     }
     if (!allowed) {
         logEvent(c, "$source -> skipped (disabled)")
-        return
+        return false
     }
     if (sp.getString("video_uri", null) == null) {
         logEvent(c, "$source -> skipped (no video)")
-        return
+        return false
     }
 
     val intervalMin = sp.getInt("welcome_interval_min", DEFAULT_WELCOME_INTERVAL_MIN)
@@ -232,8 +236,12 @@ fun launchWelcome(
 
     if (!force && intervalMin > 0 && now - last < intervalMin * 60_000L) {
         val minsAgo = ((now - last) / 60_000L).coerceAtLeast(0)
-        logEvent(c, "$source -> skipped (played ${minsAgo}m ago, repeat every ${intervalMin}m)")
-        return
+        val leftSec = ((intervalMin * 60_000L - (now - last)) / 1000L).coerceAtLeast(0)
+        logEvent(
+            c,
+            "$source -> skipped (played ${minsAgo}m ago, repeat every ${intervalMin}m, ${leftSec}s left)"
+        )
+        return false
     }
     sp.edit()
         .putLong("last_welcome", now)
@@ -250,6 +258,7 @@ fun launchWelcome(
     // Android 10+ may swallow the start until the app is allowed to draw overlays,
     // so try again a few seconds later.
     scheduleWelcomeRetry(c, 3_500L, 0)
+    return true
 }
 
 /**
@@ -257,6 +266,7 @@ fun launchWelcome(
  * [StartupReceiver] with `welcome_retry = true`.
  */
 fun scheduleWelcomeRetry(c: Context, delayMs: Long, attempt: Int) {
+    if (gentleAutoStartEnabled(c)) return
     try {
         val am = c.getSystemService(AlarmManager::class.java)
         val pi = PendingIntent.getBroadcast(
@@ -372,6 +382,65 @@ fun welcomeOnDashboardOpen(c: Context, firstOpen: Boolean): Boolean {
 }
 
 /**
+ * Wake/boot auto-open should replay the welcome video even when Android reuses
+ * the existing MainActivity instance (onNewIntent instead of onCreate).
+ * It honors the repeat interval chosen in Settings (e.g. 15 minutes) and the
+ * boot-video toggle, so a video played recently is not repeated on auto launch.
+ */
+fun welcomeOnAutoWake(c: Context): Boolean {
+    if (DriveState.welcomeVisible) return false
+    val sp = Prefs.sp(c)
+    val uri = sp.getString("video_uri", null) ?: return false
+    // Only play on auto-wake when a local video file really exists. A missing USB
+    // video would otherwise flash a black WelcomeActivity and fall back to HOME.
+    val local = internalVideoFile(c) != null ||
+        (uri.startsWith("/") && java.io.File(uri).isFile) ||
+        (uri.startsWith("file:") && java.io.File(Uri.parse(uri).path ?: "").isFile)
+    if (!local) {
+        logEvent(c, "AUTO WAKE -> video skipped (no local file)")
+        return false
+    }
+    // Play once per fresh auto/HOME launch, never on alarm-clock retries of the
+    // same ignition event. A day-based token used to block every auto launch
+    // after the first one of the day.
+    val now = System.currentTimeMillis()
+    if (now - sp.getLong("last_welcome", 0L) < 15_000L) {
+        logEvent(c, "AUTO WAKE -> video skipped (just played)")
+        return false
+    }
+    val launchAt = sp.getLong(PREF_AUTO_LAUNCH_AT, 0L)
+    val wakeAt = sp.getLong(PREF_WAKE_EVENT_AT, 0L)
+    val token = when {
+        launchAt > 0L && now - launchAt < 120_000L -> launchAt
+        wakeAt > 0L && now - wakeAt < 120_000L -> wakeAt
+        else -> {
+            logEvent(c, "AUTO WAKE -> video skipped (no fresh launch event)")
+            return false
+        }
+    }
+    val lastToken = sp.getLong("welcome_auto_wake_token", -1L)
+    if (lastToken == token) {
+        logEvent(c, "AUTO WAKE -> video skipped (already played for this wake)")
+        return false
+    }
+    // Respect "Show it again only after" on auto launches too; only mark this
+    // wake token when the video is actually due and starts.
+    val started = launchWelcome(c, "AUTO WAKE", force = false, requireBootToggle = true)
+    if (started) sp.edit().putLong("welcome_auto_wake_token", token).apply()
+    return started
+}
+
+/** Marks a fresh boot/HOME/wake-driven carx launch so the welcome video can play once for it. */
+fun markAutoLaunch(c: Context, source: String) {
+    val now = System.currentTimeMillis()
+    Prefs.sp(c).edit()
+        .putLong(PREF_AUTO_LAUNCH_AT, now)
+        .putLong(PREF_WAKE_EVENT_AT, now)
+        .apply()
+    logEvent(c, "AUTO LAUNCH ($source)")
+}
+
+/**
  * Fallback for units that refuse background activity starts: a full-screen intent
  * notification opens the video without the driver hunting for the app.
  */
@@ -413,6 +482,234 @@ fun notifyWelcomeReady(c: Context, token: Long) {
 }
 
 // ---------- Open the dashboard automatically ----------
+const val PREF_AUTO_WAKE_AFTER_RESTART = "auto_wake_after_restart"
+const val EXTRA_AUTO_WAKE = "carx_auto_wake"
+
+/** Master switch for boot/wake auto-open. This does not change the launcher. */
+fun autoWakeAfterRestartEnabled(c: Context): Boolean =
+    Prefs.sp(c).getBoolean(PREF_AUTO_WAKE_AFTER_RESTART, true)
+
+/**
+ * Safe/calm mode for head units that are sensitive to repeated alarm and GPS
+ * re-registration during boot. Keeps manual app use and the GPS service, but
+ * stops repeating wake/keep-alive alarms and GPS re-arming.
+ */
+const val PREF_GENTLE_AUTOSTART = "gentle_autostart"
+fun gentleAutoStartEnabled(c: Context): Boolean =
+    Prefs.sp(c).getBoolean(PREF_GENTLE_AUTOSTART, false)
+
+const val PREF_DASHBOARD_FOREGROUND_AT = "dashboard_foreground_at"
+const val PREF_WAKE_EVENT_AT = "wake_event_at"
+const val PREF_AUTO_LAUNCH_AT = "auto_launch_at"
+const val PREF_DISPLAY_WAS_ON = "display_was_on"
+const val PREF_LAUNCHER_MODE = "launcher_mode"
+const val ACTION_DISPLAY_WAKE_CHECK = "com.example.carxx.DISPLAY_WAKE_CHECK"
+
+/** Persisted so a display-wake receiver can tell if the dashboard is in front even after process death. */
+fun markDashboardForeground(c: Context) {
+    Prefs.sp(c).edit().putLong(PREF_DASHBOARD_FOREGROUND_AT, System.currentTimeMillis()).apply()
+}
+
+fun markDashboardBackground(c: Context) {
+    Prefs.sp(c).edit().putLong(PREF_DASHBOARD_FOREGROUND_AT, 0L).apply()
+}
+
+fun isDashboardInFront(c: Context): Boolean {
+    if (DriveState.dashboardVisible || DriveState.welcomeVisible) return true
+    val at = Prefs.sp(c).getLong(PREF_DASHBOARD_FOREGROUND_AT, 0L)
+    return at > 0L && System.currentTimeMillis() - at < 45_000L
+}
+
+fun isDisplayInteractive(c: Context): Boolean = try {
+    val pm = c.getSystemService(PowerManager::class.java)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) pm.isInteractive
+    else @Suppress("DEPRECATION") pm.isScreenOn
+} catch (_: Exception) {
+    false
+}
+
+fun isCarxLauncherModeEnabled(c: Context): Boolean =
+    Prefs.sp(c).getBoolean("home_alias", false) || Prefs.sp(c).getBoolean(PREF_LAUNCHER_MODE, false)
+
+fun isHomeIntent(intent: Intent?): Boolean {
+    if (intent == null) return false
+    return intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME)
+}
+
+fun launchRealSystemHome(a: Activity): Boolean {
+    return try {
+        val pm = a.packageManager
+        val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val resolved = pm.queryIntentActivities(query, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+        val target = resolved
+            .mapNotNull { it.activityInfo }
+            .firstOrNull { info -> info.packageName != a.packageName }
+        if (target == null) {
+            logEvent(a, "HOME handoff: no system launcher found")
+            false
+        } else {
+            val i = Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_HOME)
+                .setComponent(ComponentName(target.packageName, target.name))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            a.startActivity(i)
+            logEvent(a, "HOME handoff -> ${target.packageName}")
+            true
+        }
+    } catch (e: Exception) {
+        logEvent(a, "HOME handoff failed: ${e.javaClass.simpleName}")
+        false
+    }
+}
+
+/** Debounces duplicate wake broadcasts; only set when an activity start actually succeeds. */
+private var lastAutoWakeOpenAt = 0L
+
+/**
+ * Opens the dashboard after a boot or a screen wake. Unlike [launchDashboard],
+ * this intentionally overrides the Back/HOME "driver left" guard: a restart or
+ * ignition wake is a fresh event. The Settings switch is the way to opt out.
+ */
+fun launchDashboardAfterWake(c: Context, source: String): Boolean {
+    if (!autoWakeAfterRestartEnabled(c)) {
+        logEvent(c, "$source skipped (auto wake disabled)")
+        return false
+    }
+    if (DriveState.welcomeVisible) {
+        logEvent(c, "$source deferred (welcome video)")
+        return false
+    }
+    val now = SystemClock.elapsedRealtime()
+    if (now - lastAutoWakeOpenAt < 2_000L) return false
+    if (isDashboardInFront(c)) {
+        logEvent(c, "$source -> already in front")
+        return false
+    }
+    DriveState.userLeftApp = false
+
+    // A head unit can go back to sleep before a background activity start is
+    // processed. Hold a partial wake lock just long enough to finish the launch.
+    try {
+        val pm = c.getSystemService(PowerManager::class.java)
+        pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "carxx:auto_wake")
+            .acquire(10_000L)
+    } catch (_: Exception) {
+    }
+
+    return try {
+        c.startActivity(
+            Intent(c, MainActivity::class.java).apply {
+                putExtra(EXTRA_AUTO_WAKE, true)
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+            }
+        )
+        lastAutoWakeOpenAt = now
+        logEvent(c, "$source -> OPEN dashboard (wake)")
+        true
+    } catch (e: Exception) {
+        logEvent(c, "$source -> dashboard blocked (${e.javaClass.simpleName})")
+        false
+    }
+}
+
+/**
+ * Periodic safety net: wakes the process even in Doze to check whether the
+ * display came on and the dashboard is missing. Re-arms itself every call.
+ */
+fun scheduleDisplayWakeCheck(c: Context, delayMs: Long = 20_000L) {
+    if (!autoWakeAfterRestartEnabled(c) || gentleAutoStartEnabled(c)) return
+    if (!Prefs.sp(c).getBoolean("open_on_wake", true)) return
+    try {
+        val am = c.getSystemService(AlarmManager::class.java)
+        val pi = PendingIntent.getBroadcast(
+            c, 700,
+            Intent(c, DisplayWakeReceiver::class.java).setAction(ACTION_DISPLAY_WAKE_CHECK),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val at = System.currentTimeMillis() + delayMs
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+        } else {
+            am.set(AlarmManager.RTC_WAKEUP, at, pi)
+        }
+    } catch (e: Exception) {
+        logEvent(c, "WAKE check not scheduled: ${e.javaClass.simpleName}")
+    }
+}
+
+/**
+ * Unified display-wake handler. [fromWakeBroadcast] is true for a fresh
+ * SCREEN_ON/USER_PRESENT event; otherwise this only retries a recent wake that
+ * did not manage to bring the dashboard to the front.
+ */
+fun handleDisplayWake(c: Context, source: String, fromWakeBroadcast: Boolean = false) {
+    if (!autoWakeAfterRestartEnabled(c)) return
+    if (!Prefs.sp(c).getBoolean("open_on_wake", true)) return
+    if (!isDisplayInteractive(c)) return
+    val sp = Prefs.sp(c)
+    val now = System.currentTimeMillis()
+    if (fromWakeBroadcast) {
+        sp.edit().putLong(PREF_WAKE_EVENT_AT, now).apply()
+        markPowerOn(c, source)
+    } else {
+        val at = sp.getLong(PREF_WAKE_EVENT_AT, 0L)
+        if (at <= 0L || now - at > 75_000L) return
+    }
+    if (isDashboardInFront(c)) {
+        scheduleDisplayWakeCheck(c, 30_000L)
+        return
+    }
+    try { c.startTripService(Intent(c, TripService::class.java)) } catch (_: Exception) { }
+    val opened = launchDashboardAfterWake(c, source)
+    // Alarm-clock activity launches are exempt from Android 10+ background start
+    // limits, so they still work when the process was killed or the launcher takes
+    // focus back after wake. Only schedule on a fresh wake to avoid loops.
+    if (fromWakeBroadcast) {
+        scheduleDashboardWakeAlarm(c, 1_200L, 600)
+        scheduleDashboardWakeAlarm(c, 6_000L, 601)
+    }
+    scheduleDisplayWakeCheck(c, 20_000L)
+    if (!opened && !Settings.canDrawOverlays(c)) notifyDashboardReady(c)
+}
+
+class DisplayWakeReceiver : BroadcastReceiver() {
+    override fun onReceive(c: Context, i: Intent) {
+        val action = i.action ?: return
+        val sp = Prefs.sp(c)
+        if (action == Intent.ACTION_SCREEN_OFF) {
+            markDashboardBackground(c)
+            sp.edit().putBoolean(PREF_DISPLAY_WAS_ON, false).apply()
+            scheduleDisplayWakeCheck(c, 30_000L)
+            return
+        }
+        if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
+            sp.edit().putBoolean(PREF_DISPLAY_WAS_ON, true).apply()
+            handleDisplayWake(c, "WAKE:${action.substringAfterLast('.')}", fromWakeBroadcast = true)
+        } else if (action == ACTION_DISPLAY_WAKE_CHECK) {
+            val interactive = isDisplayInteractive(c)
+            scheduleDisplayWakeCheck(c, if (interactive) 20_000L else 30_000L)
+            val wasOn = sp.getBoolean(PREF_DISPLAY_WAS_ON, false)
+            if (interactive && !wasOn) {
+                // Display came on while the process was dead/asleep and no
+                // SCREEN_ON broadcast reached a live receiver. Treat it as a
+                // fresh ignition/key-on wake.
+                sp.edit().putBoolean(PREF_DISPLAY_WAS_ON, true).apply()
+                logEvent(c, "DISPLAY WAKE detected by check")
+                handleDisplayWake(c, "WAKE DETECTED", fromWakeBroadcast = true)
+            } else if (!interactive) {
+                if (wasOn) markDashboardBackground(c)
+                sp.edit().putBoolean(PREF_DISPLAY_WAS_ON, false).apply()
+            } else {
+                handleDisplayWake(c, "WAKE CHECK")
+            }
+        }
+    }
+}
+
 /**
  * Brings the dashboard to the front. Android 10+ blocks activity starts from the
  * background unless the app holds "Display over other apps" — which carx already
@@ -472,6 +769,7 @@ fun openCarxFromOverlay(c: Context, source: String): Boolean {
  * units only send it late), so the dashboard is opened again a few times.
  */
 fun scheduleStartupRetry(c: Context, delayMs: Long = 6_000L, attempt: Int = 0) {
+    if (gentleAutoStartEnabled(c)) return
     try {
         val am = c.getSystemService(AlarmManager::class.java)
         val pi = PendingIntent.getBroadcast(
@@ -490,6 +788,38 @@ fun scheduleStartupRetry(c: Context, delayMs: Long = 6_000L, attempt: Int = 0) {
     }
 }
 
+/**
+ * Schedules a direct activity launch via AlarmManager alarm clock. Alarm-clock
+ * PendingIntents are exempt from Android 10+ background activity-start limits,
+ * which makes this the most reliable way to auto-open the dashboard on boot/wake.
+ */
+fun scheduleDashboardWakeAlarm(c: Context, delayMs: Long, attempt: Int) {
+    if (!autoWakeAfterRestartEnabled(c) || gentleAutoStartEnabled(c)) return
+    try {
+        val am = c.getSystemService(AlarmManager::class.java)
+        val openIntent = Intent(c, MainActivity::class.java).apply {
+            putExtra(EXTRA_AUTO_WAKE, true)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+            )
+        }
+        val openPi = PendingIntent.getActivity(
+            c, 300 + attempt, openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val at = System.currentTimeMillis() + delayMs
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            am.setAlarmClock(AlarmManager.AlarmClockInfo(at, openPi), openPi)
+        } else {
+            am.set(AlarmManager.RTC_WAKEUP, at, openPi)
+        }
+    } catch (e: Exception) {
+        logEvent(c, "WAKE alarm not scheduled: ${e.javaClass.simpleName}")
+    }
+}
+
 class StartupReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
         if (i.getBooleanExtra("welcome_retry", false)) {
@@ -499,9 +829,11 @@ class StartupReceiver : BroadcastReceiver() {
         val attempt = i.getIntExtra("attempt", 0)
         logEvent(c, "STARTUP retry #${attempt + 1}")
         try { c.startTripService(Intent(c, TripService::class.java)) } catch (_: Exception) { }
-        if (Prefs.sp(c).getBoolean("open_on_boot", true)) {
-            launchDashboard(c, "RETRY#${attempt + 1}")
+        if (autoWakeAfterRestartEnabled(c) && Prefs.sp(c).getBoolean("open_on_boot", true)) {
+            launchDashboardAfterWake(c, "RETRY#${attempt + 1}")
             if (!Settings.canDrawOverlays(c)) notifyDashboardReady(c)
+            // Also schedule a direct alarm-clock launch for this retry pass.
+            scheduleDashboardWakeAlarm(c, 1_500L, attempt + 10)
         }
         if (attempt < 4) {
             // Head units take a long time to finish booting. Keep trying for a
@@ -551,8 +883,42 @@ fun notifyDashboardReady(c: Context) {
 }
 
 // ---------- Animated, silent banner drawn over any app ----------
-/** Every full-screen banner stays up for exactly this long. */
+/** Default full-screen banner duration. The home banner uses its own 30s timeline. */
 const val BANNER_DISPLAY_MS = 10_000L
+const val HOME_BANNER_DISPLAY_MS = 30_000L
+
+// ---------- Overspeed limit (chosen in Settings) ----------
+const val PREF_SPEED_LIMIT_KMH = "overspeed_limit_kmh"
+const val DEFAULT_SPEED_LIMIT_KMH = 100
+val SPEED_LIMIT_OPTIONS = listOf(40, 50, 60, 70, 80, 100, 120)
+
+/** Reads the saved limit, falling back to 100 if an old/invalid value is stored. */
+fun savedSpeedLimitKmh(c: Context): Int {
+    val stored = Prefs.sp(c).getInt(PREF_SPEED_LIMIT_KMH, DEFAULT_SPEED_LIMIT_KMH)
+    return SPEED_LIMIT_OPTIONS.firstOrNull { it == stored } ?: DEFAULT_SPEED_LIMIT_KMH
+}
+
+/** The alert re-arms 5 km/h below the chosen limit so it cannot flicker. */
+private fun overspeedClearKmh(limitKmh: Int): Float = (limitKmh - 5).coerceAtLeast(0).toFloat()
+
+/** Anything faster than this from a single GPS fix is treated as a satellite spike. */
+const val MAX_PLAUSIBLE_MPS = 64f
+const val MAX_PLAUSIBLE_KMH = MAX_PLAUSIBLE_MPS * 3.6f
+
+/** Continuous driving reminder: one rest alert every 2 hours behind the wheel. */
+const val REST_REMINDER_INTERVAL_SEC = 2 * 3600
+const val PARKED_RESET_MS = 5 * 60_000L
+const val PREF_CONTINUOUS_DRIVE_SEC = "continuous_drive_sec"
+const val PREF_NEXT_REST_REMINDER_SEC = "next_rest_reminder_sec"
+
+/** User calibration for the difference between the gauge and the car speedometer. */
+const val PREF_SPEED_OFFSET_KMH = "speed_offset_kmh"
+const val MAX_SPEED_OFFSET_KMH = 15
+
+fun savedSpeedOffsetKmh(c: Context): Float =
+    Prefs.sp(c).getInt(PREF_SPEED_OFFSET_KMH, 0)
+        .coerceIn(-MAX_SPEED_OFFSET_KMH, MAX_SPEED_OFFSET_KMH)
+        .toFloat()
 
 /** The home arrival banner uses one clean, premium white design. */
 enum class HomeBannerStyle { WHITE }
@@ -605,9 +971,11 @@ private fun setDoubleTapToOpen(view: View, onDoubleTap: () -> Unit) {
     view.setOnTouchListener { v, event -> detector.onTouchEvent(event) }
 }
 
-/** Full-screen "HOME" arrival banner (landscape head unit), styled like the city welcome. */
+/** Full-screen destination-arrival banner (landscape head unit), styled like the city welcome. */
 class HomeBannerView(
     context: Context,
+    private val destinationPlace: String = "HOME",
+    private val reachedLabel: String = "REACHED HOME",
     private val onFinished: () -> Unit = {},
     private val onOpenApp: () -> Unit = {}
 ) : FrameLayout(context) {
@@ -633,7 +1001,12 @@ class HomeBannerView(
     private val statsRow = LinearLayout(context)
     private val statTiles = mutableListOf<LinearLayout>()
 
-    private val reachedText = "REACHED HOME"
+    private val journeyStage = LinearLayout(context)
+    private lateinit var journeyRoute: TravelRouteView
+    private val journeyNow = TextView(context)
+    private val routeStops = buildRouteStops()
+
+    private val reachedText = reachedLabel
 
     init {
         setDoubleTapToOpen(this) { onOpenApp() }
@@ -645,7 +1018,59 @@ class HomeBannerView(
         )
 
         buildStageOne()
+        buildJourneyStage()
         buildStageTwo()
+    }
+
+    /** Uses today's recorded route; falls back to saved/current places if needed. */
+    private fun buildRouteStops(): List<String> {
+        fun key(s: String) = s.lowercase(Locale.US)
+        val destination = destinationPlace
+        val recorded = readTripPlaces(context)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .fold(mutableListOf<String>()) { acc, name ->
+                if (acc.lastOrNull()?.let { key(it) == key(name) } != true) acc.add(name)
+                acc
+            }
+
+        val sampled = if (recorded.size <= 2) {
+            recorded
+        } else {
+            // Keep route readable: show first, then every 6th place, then last.
+            val picked = mutableListOf<String>()
+            picked.add(recorded.first())
+            var i = 6
+            while (i < recorded.lastIndex) {
+                picked.add(recorded[i])
+                i += 6
+            }
+            if (picked.lastOrNull()?.let { key(it) == key(recorded.last()) } != true) {
+                picked.add(recorded.last())
+            }
+            picked
+        }
+
+        val places = if (sampled.isEmpty()) {
+            val current = DriveState.currentCity?.name ?: HOMETOWN
+            val saved = readVisitedCities(context)
+                .map { it.name }
+                .fold(mutableListOf<String>()) { acc, name ->
+                    if (acc.lastOrNull()?.let { key(it) == key(name) } != true) acc.add(name)
+                    acc
+                }
+                .takeLast(5)
+            (listOf(current) + saved).fold(mutableListOf<String>()) { acc, name ->
+                if (acc.lastOrNull()?.let { key(it) == key(name) } != true) acc.add(name)
+                acc
+            }.takeLast(6)
+        } else sampled
+
+        val withDestination = (places + destination).fold(mutableListOf<String>()) { acc, name ->
+            if (acc.lastOrNull()?.let { key(it) == key(name) } != true) acc.add(name)
+            acc
+        }
+        return if (withDestination.size < 2) listOf(HOMETOWN, destination) else withDestination.takeLast(8)
     }
 
     private fun buildStageOne() {
@@ -709,6 +1134,48 @@ class HomeBannerView(
         stage1.addView(stageLine, LinearLayout.LayoutParams(MATCH_PARENT, dp(2f).toInt()).apply {
             topMargin = dp(26f).toInt()
         })
+    }
+
+    /** Short route movie: shown between "REACHED DESTINATION" and today's figures. */
+    private fun buildJourneyStage() {
+        journeyStage.orientation = LinearLayout.VERTICAL
+        journeyStage.gravity = Gravity.CENTER_HORIZONTAL
+        journeyStage.setPadding(dp(20f).toInt(), dp(6f).toInt(), dp(20f).toInt(), dp(6f).toInt())
+        journeyStage.alpha = 0f
+        journeyStage.translationY = dp(18f)
+        addView(journeyStage, LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
+        setDoubleTapToOpen(journeyStage) { onOpenApp() }
+
+        journeyStage.addView(TextView(context).apply {
+            text = "TODAY'S JOURNEY"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(0xCC8686AC.toInt())
+            letterSpacing = 0.34f
+            gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+
+        journeyNow.apply {
+            text = "${routeStops.first()}  →  $destinationPlace"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            setTextColor(ink)
+            letterSpacing = 0.04f
+            gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+            setPadding(0, dp(5f).toInt(), 0, dp(2f).toInt())
+        }
+        journeyStage.addView(journeyNow)
+
+        journeyRoute = TravelRouteView(context, routeStops)
+        journeyRoute.onStopChanged = { place ->
+            journeyNow.text = if (place == destinationPlace) reachedLabel else "PASSING  $place"
+        }
+        journeyStage.addView(
+            journeyRoute,
+            LayoutParams(MATCH_PARENT, dp(224f).toInt()).apply {
+                topMargin = dp(8f).toInt()
+            }
+        )
     }
 
     private fun buildStageTwo() {
@@ -808,13 +1275,13 @@ class HomeBannerView(
     }
 
     private fun start() {
-        // Every banner disappears after the same 10 seconds.
-        scheduleDismiss(BANNER_DISPLAY_MS)
+        // The full welcome, route movie and figures finish inside 30 seconds.
+        scheduleDismiss(HOME_BANNER_DISPLAY_MS - 450L)
 
-        // Stage 1: "WELCOME BACK / REACHED HOME".
-        brand.animate().alpha(1f).setDuration(420L).start()
+        // Stage 1: "WELCOME BACK / REACHED DESTINATION".
+        brand.animate().alpha(1f).setDuration(1260L).start()
         welcomeBack.animate().alpha(1f).translationY(0f)
-            .setStartDelay(180L).setDuration(480L)
+            .setStartDelay(540L).setDuration(1440L)
             .setInterpolator(DecelerateInterpolator()).start()
 
         for (i in 0 until reachedRow.childCount) {
@@ -822,46 +1289,65 @@ class HomeBannerView(
             handler.postDelayed({
                 letter.animate()
                     .alpha(1f).translationY(0f)
-                    .setDuration(560L)
+                    .setDuration(1680L)
                     .setInterpolator(DecelerateInterpolator())
                     .start()
-            }, 260L + i * 42L)
+            }, 780L + i * 126L)
         }
 
-        val lineStart = 260L + reachedRow.childCount * 42L
+        val lineStart = 780L + reachedRow.childCount * 126L
         handler.postDelayed({
             stageLine.animate()
                 .scaleX(1f)
-                .setDuration(680L)
+                .setDuration(2040L)
                 .setInterpolator(AccelerateDecelerateInterpolator())
                 .start()
         }, lineStart)
 
-        // Stage 1 fades away, then the idle message and trip stats fade in.
+        // Stage 1: "REACHED DESTINATION" holds for the full 0–5s, then clears the
+        // screen for the animated trip route.
         handler.postDelayed({
             stage1.animate()
                 .alpha(0f).translationY(-dp(24f))
-                .setDuration(520L)
+                .setDuration(1380L)
                 .setInterpolator(AccelerateDecelerateInterpolator())
                 .start()
-        }, 2300L)
+        }, 5000L)
 
+        // Stage 2: the car drives through today's places and ends at home.
+        handler.postDelayed({
+            journeyStage.animate()
+                .alpha(1f).translationY(0f)
+                .setDuration(1260L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        }, 5250L)
+        handler.postDelayed({ journeyRoute.start(13_950L) }, 5700L)
+        handler.postDelayed({
+            journeyStage.animate()
+                .alpha(0f).translationY(-dp(20f))
+                .setDuration(1260L)
+                .setInterpolator(AccelerateDecelerateInterpolator())
+                .start()
+        }, 19_800L)
+
+        // Stage 3: only now are today's distance and driving time revealed.
         handler.postDelayed({
             stage2.animate()
                 .alpha(1f).translationY(0f)
-                .setDuration(680L)
+                .setDuration(1560L)
                 .setInterpolator(DecelerateInterpolator())
                 .start()
-        }, 2750L)
+        }, 20_700L)
 
         statTiles.forEachIndexed { i, tile ->
             handler.postDelayed({
                 tile.animate()
                     .alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
-                    .setDuration(600L)
+                    .setDuration(1680L)
                     .setInterpolator(OvershootInterpolator(0.5f))
                     .start()
-            }, 3000L + i * 160L)
+            }, 21_510L + i * 450L)
         }
     }
 
@@ -941,11 +1427,25 @@ class PlaceBanner(context: Context) {
             SplashStyle.STATE
         )
 
-    /** Home arrival: animated full-screen banner, cycling through its styles. */
+    /** Automatic home arrival: the banner says REACHED HOME. */
     fun showHome(): Boolean {
         val style = HomeBannerCycle.next(ctx)
         HomeBannerCycle.markShown(ctx, style)
-        return showHomeStyle(style, "HOME BANNER")
+        return showHomeStyle(style, "HOME BANNER", "HOME", "REACHED HOME")
+    }
+
+    /** Shifa arrival keeps its own label; it is not offered as a manual preview. */
+    fun showShifa(): Boolean {
+        val style = HomeBannerCycle.next(ctx)
+        HomeBannerCycle.markShown(ctx, style)
+        return showHomeStyle(style, "SHIFA BANNER", "SHIFA", "REACHED SHIFA")
+    }
+
+    /** Manual End trip is the only path that says REACHED DESTINATION. */
+    fun showEndTrip(): Boolean {
+        val style = HomeBannerCycle.next(ctx)
+        HomeBannerCycle.markShown(ctx, style)
+        return showHomeStyle(style, "END TRIP BANNER", "DESTINATION", "REACHED DESTINATION")
     }
 
     /** Manual previews use the same code path but do not advance the rotation. */
@@ -954,9 +1454,21 @@ class PlaceBanner(context: Context) {
     fun previewLatestHome(): Boolean = previewHome(HomeBannerCycle.latest(ctx))
 
     fun previewHome(style: HomeBannerStyle): Boolean =
-        showHomeStyle(style, "HOME BANNER PREVIEW")
+        showHomeStyle(style, "HOME BANNER PREVIEW", "HOME", "REACHED HOME")
 
-    private fun showHomeStyle(style: HomeBannerStyle, logTag: String): Boolean {
+    fun previewCurrentEndTrip(): Boolean = previewEndTrip(HomeBannerCycle.next(ctx))
+
+    fun previewLatestEndTrip(): Boolean = previewEndTrip(HomeBannerCycle.latest(ctx))
+
+    fun previewEndTrip(style: HomeBannerStyle): Boolean =
+        showHomeStyle(style, "END TRIP BANNER PREVIEW", "DESTINATION", "REACHED DESTINATION")
+
+    private fun showHomeStyle(
+        style: HomeBannerStyle,
+        logTag: String,
+        destinationPlace: String = "HOME",
+        reachedLabel: String = "REACHED HOME"
+    ): Boolean {
         if (!Settings.canDrawOverlays(ctx)) {
             logEvent(ctx, "SPLASH blocked: overlay permission missing")
             return false
@@ -967,6 +1479,8 @@ class PlaceBanner(context: Context) {
             lateinit var banner: HomeBannerView
             banner = HomeBannerView(
                 ctx,
+                destinationPlace,
+                reachedLabel,
                 onFinished = { if (current === banner) remove() },
                 onOpenApp = {
                     openCarxFromOverlay(ctx, "BANNER double tap")
@@ -985,8 +1499,97 @@ class PlaceBanner(context: Context) {
         return true
     }
 
+    /** Overspeed: a loud red full-screen alert above the chosen speed limit. */
+    fun showOverspeed(speedKmh: Float, limitKmh: Int): Boolean {
+        val speed = speedKmh.roundToInt()
+        logEvent(ctx, "OVERSPEED $speed km/h (limit $limitKmh)")
+        playSafetyBeep(ctx, BeepKind.OVERSPEED)
+        return showSplash(
+            "OVERSPEED",
+            "SLOW DOWN",
+            "CURRENT SPEED  $speed KM/H\nLIMIT  $limitKmh KM/H  •  DRIVE SAFE",
+            SplashStyle.OVERSPEED
+        )
+    }
+
+    /** Continuous-driving rest reminder (2+ hours behind the wheel): ApexDrive HUD design. */
+    fun showRestReminder(drivenHours: Float): Boolean {
+        if (!Settings.canDrawOverlays(ctx)) {
+            logEvent(ctx, "REST REMINDER blocked: overlay permission missing")
+            return false
+        }
+        logEvent(ctx, "REST REMINDER (${drivenHours.roundToInt()}h continuous driving)")
+        playSafetyBeep(ctx, BeepKind.REST)
+        handler.post {
+            remove()
+            lateinit var view: RestBannerView
+            view = RestBannerView(
+                ctx,
+                onFinished = { if (current === view) remove() },
+                onOpenApp = {
+                    openCarxFromOverlay(ctx, "REST BANNER Find Rest Stop")
+                    handler.post { if (current === view) remove() }
+                }
+            )
+            try {
+                wm.addView(view, splashOverlayParams())
+            } catch (e: Exception) {
+                logEvent(ctx, "REST BANNER error: ${e.javaClass.simpleName}")
+                return@post
+            }
+            current = view
+            DriveState.citySplashVisible = true
+        }
+        return true
+    }
+
+    /** 7 PM greeting that accompanies the automatic dark-theme switch. */
+    fun showEveningTheme(): Boolean {
+        if (DriveState.welcomeVisible) {
+            logEvent(ctx, "7 PM NIGHT THEME BANNER deferred (welcome video)")
+            return false
+        }
+        return showSafetyBanner(
+            SafetyBannerKind.EVENING, 0f, "7 PM NIGHT THEME BANNER"
+        )
+    }
+
+    private fun showSafetyBanner(kind: SafetyBannerKind, hours: Float, logTag: String): Boolean {
+        if (!Settings.canDrawOverlays(ctx)) {
+            logEvent(ctx, "$logTag blocked: overlay permission missing")
+            return false
+        }
+        logEvent(ctx, logTag)
+        if (kind == SafetyBannerKind.REST) playSafetyBeep(ctx, BeepKind.REST)
+        handler.post {
+            remove()
+            lateinit var view: SafetyBannerView
+            view = SafetyBannerView(
+                ctx,
+                kind,
+                hours,
+                onFinished = { if (current === view) remove() },
+                onOpenApp = {
+                    openCarxFromOverlay(ctx, "SAFETY BANNER double tap")
+                    handler.post { if (current === view) remove() }
+                }
+            )
+            try {
+                wm.addView(view, splashOverlayParams())
+            } catch (e: Exception) {
+                logEvent(ctx, "SAFETY BANNER error: ${e.javaClass.simpleName}")
+                return@post
+            }
+            current = view
+            DriveState.citySplashVisible = true
+        }
+        return true
+    }
+
     /** Each arrival type gets its own palette: district amber, places violet, etc. */
-    private enum class SplashStyle { CITY, TOWN, DISTRICT, STATE, HOME, AIRPORT, SPOT }
+    private enum class SplashStyle {
+        CITY, TOWN, DISTRICT, STATE, HOME, AIRPORT, SPOT, OVERSPEED
+    }
 
     /** Airports and tourist spots share the violet palette — no video step for either. */
     fun showLandmark(landmark: Landmark): Boolean = showSplash(
@@ -1062,6 +1665,7 @@ class PlaceBanner(context: Context) {
         val stateChange = style == SplashStyle.STATE
         val airport = style == SplashStyle.AIRPORT
         val spot = style == SplashStyle.SPOT
+        val overspeed = style == SplashStyle.OVERSPEED
         val density = ctx.resources.displayMetrics.density
         val screenDp = (ctx.resources.displayMetrics.widthPixels / density).toInt()
         val available = (screenDp - 96).coerceAtLeast(240)
@@ -1076,12 +1680,14 @@ class PlaceBanner(context: Context) {
         val nameSize = min(desired, fitted)
 
         val accent = when {
+            overspeed -> 0xFFFF8A8A.toInt()
             home -> 0xFF8686AC.toInt()
             district -> 0xFFFFC66D.toInt()
             stateChange || airport || spot -> 0xFFC084FC.toInt()
             else -> 0xFF35E0C4.toInt()
         }
         val accentSoft = when {
+            overspeed -> 0xFFFFD6D6.toInt()
             home -> 0xFFDDDDEE.toInt()
             district -> 0xFFFFE3AE.toInt()
             stateChange || airport || spot -> 0xFFE9D5FF.toInt()
@@ -1092,6 +1698,7 @@ class PlaceBanner(context: Context) {
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
                 when {
+                    overspeed -> intArrayOf(0xF6450505.toInt(), 0xF68B0A0A.toInt(), 0xF63D0000.toInt())
                     home -> intArrayOf(0xF6272757.toInt(), 0xF68686AC.toInt())
                     district -> intArrayOf(0xF60D0B06.toInt(), 0xF61C1408.toInt(), 0xF63A2408.toInt())
                     stateChange || airport || spot ->
@@ -1108,6 +1715,7 @@ class PlaceBanner(context: Context) {
                 shape = GradientDrawable.OVAL
                 gradientType = GradientDrawable.RADIAL_GRADIENT
                 when {
+                    overspeed -> colors = intArrayOf(0x66FF5252, 0x00FF5252)
                     home -> colors = intArrayOf(0x00000000, 0x00000000)
                     district -> colors = intArrayOf(0x40FFC66D, 0x00FFC66D)
                     stateChange || airport || spot -> colors = intArrayOf(0x40C084FC, 0x00C084FC)
@@ -1128,6 +1736,7 @@ class PlaceBanner(context: Context) {
         content.addView(TextView(ctx).apply {
             text = "CARX"
             setTextColor(when {
+                overspeed -> 0x80FF8A8A.toInt()
                 home -> 0xCC8686AC.toInt()
                 district -> 0x80FFC66D.toInt()
                 stateChange || airport || spot -> 0x80C084FC.toInt()
@@ -1181,6 +1790,7 @@ class PlaceBanner(context: Context) {
         val subView = TextView(ctx).apply {
             text = sub
             setTextColor(when {
+                overspeed -> 0xFFFFE0E0.toInt()
                 home -> 0xFFDDDDEE.toInt()
                 stateChange || airport || spot -> 0xFFF3E8FF.toInt()
                 else -> 0xFFD6FFF7.toInt()
@@ -1249,8 +1859,9 @@ class PlaceBanner(context: Context) {
     }
 }
 
-// ---------- Keep the service alive: 15-minute watchdog ----------
-fun scheduleKeepAlive(c: Context) {
+// ---------- Keep the service alive: watchdog (Doze-safe one-shot reschedule) ----------
+fun scheduleKeepAlive(c: Context, delayMs: Long = 60_000L) {
+    if (gentleAutoStartEnabled(c)) return
     try {
         val am = c.getSystemService(AlarmManager::class.java)
         val pi = PendingIntent.getBroadcast(
@@ -1258,18 +1869,25 @@ fun scheduleKeepAlive(c: Context) {
             Intent(c, KeepAliveReceiver::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        am.setInexactRepeating(
-            AlarmManager.RTC_WAKEUP,
-            System.currentTimeMillis() + 15 * 60_000L,
-            15 * 60_000L,
-            pi
-        )
+        val at = System.currentTimeMillis() + delayMs
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+        } else {
+            am.set(AlarmManager.RTC_WAKEUP, at, pi)
+        }
     } catch (_: Exception) { }
 }
 
 class KeepAliveReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
-        c.startTripService(Intent(c, TripService::class.java))
+        if (gentleAutoStartEnabled(c)) return
+        try { c.startTripService(Intent(c, TripService::class.java)) } catch (_: Exception) { }
+        // 7 PM dark theme switch / 6 AM restore, even if the dashboard is closed.
+        checkEveningTheme(c)
+        // Also check display wake in case process was dead during key-on.
+        if (isDisplayInteractive(c) && !isDashboardInFront(c)) {
+            handleDisplayWake(c, "KEEPALIVE WAKE")
+        }
         scheduleKeepAlive(c)
     }
 }
@@ -1300,17 +1918,47 @@ class BootReceiver : BroadcastReceiver() {
             }
         }
 
-        if (Prefs.sp(c).getBoolean("open_on_boot", true)) {
-            launchDashboard(c, if (unlocked) "UNLOCKED" else "BOOT")
+        if (autoWakeAfterRestartEnabled(c) && Prefs.sp(c).getBoolean("open_on_boot", true)) {
+            launchDashboardAfterWake(c, if (unlocked) "UNLOCKED" else "BOOT")
             if (!Settings.canDrawOverlays(c)) {
                 // Background activity starts are blocked without this permission,
                 // so leave a tappable notification as a fallback.
                 logEvent(c, "AUTO-OPEN blocked: allow display over other apps")
                 notifyDashboardReady(c)
+            } else {
+                // Also post the ready notification as a backup on ROMs that still
+                // block background activity starts despite overlay permission.
+                notifyDashboardReady(c)
             }
             // The launcher is often still busy at BOOT_COMPLETED, so try again
             // a few times until the dashboard is really in front.
-            scheduleStartupRetry(c, 6_000L, 0)
+            scheduleStartupRetry(c, 4_000L, 0)
+            // Alarm-clock launches bypass Android 10+ background activity limits.
+            scheduleDashboardWakeAlarm(c, 1_500L, 0)
+            scheduleDashboardWakeAlarm(c, 6_000L, 1)
+            scheduleDisplayWakeCheck(c, 10_000L)
+        }
+    }
+}
+
+/**
+ * Manifest-registered so a screen wake opens the dashboard even when the GPS
+ * service is not running. This never changes the home/launcher app.
+ */
+class WakeReceiver : BroadcastReceiver() {
+    override fun onReceive(c: Context, i: Intent) {
+        val action = i.action ?: return
+        if (action != Intent.ACTION_SCREEN_ON && action != Intent.ACTION_USER_PRESENT) return
+        if (!autoWakeAfterRestartEnabled(c) ||
+            !Prefs.sp(c).getBoolean("open_on_wake", true)
+        ) return
+
+        logEvent(c, "WAKE BROADCAST $action")
+        val pending = goAsync()
+        try {
+            handleDisplayWake(c, "SCREEN WAKE", fromWakeBroadcast = true)
+        } finally {
+            pending.finish()
         }
     }
 }
@@ -1333,6 +1981,10 @@ class TripService : Service() {
     private var townArmed = true
     private var lastPlaceName: String? = null
     private var homeArmed = true
+    private var shifaArmed = true
+
+    /** Overspeed fires once per speeding episode, then re-arms once speed is safe. */
+    private var overspeedArmed = true
 
     /** Airports and tourist spots re-arm only after the vehicle leaves them. */
     private val landmarkArmed = LANDMARKS.map { it.id }.toMutableSet()
@@ -1340,25 +1992,44 @@ class TripService : Service() {
     private var lastFixElapsed = 0L
     private var lastLat = 0.0
     private var lastLng = 0.0
+    private var lastLiveFixAt = 0L
+    private var lastProviderWasGps = false
+    private var gpsRearmCount = 0
+    private var lastGpsRearmAt = 0L
+    private var lastSpikeLogAt = 0L
+    private var smoothedSpeedKmh = 0f
+    private var lastSpeedAt = 0L
+    private var lastCacheAt = 0L
+    private var cachedIsGps = false
+    private val gpsHandler = Handler(Looper.getMainLooper())
+    private var gpsWatchdog: Runnable? = null
 
     private var tripKm = 0.0
     private var tripSeconds = 0.0
     private var tripStartedAt = 0L
     private var lastPersist = 0L
+    private var continuousDriveSec = 0.0
+    private var nextRestReminderSec = REST_REMINDER_INTERVAL_SEC.toDouble()
+    private var stoppedSinceElapsed = 0L
 
     private val powerReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             val a = i.action ?: return
             logEvent(c, a.substringAfterLast('.'))
-            if (a == Intent.ACTION_SCREEN_ON || a == Intent.ACTION_USER_PRESENT) {
-                // On head units that suspend instead of rebooting, this is the real
-                // "ignition on" moment — open the dashboard (the welcome video is
-                // tied to the app opening, not to power-on).
-                if (a == Intent.ACTION_SCREEN_ON) markPowerOn(c, "WAKE")
-                if (Prefs.sp(c).getBoolean("open_on_wake", true) && !DriveState.dashboardVisible) {
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        if (!DriveState.dashboardVisible) launchDashboard(c, "WAKE")
-                    }, 900L)
+            if (a == Intent.ACTION_SCREEN_OFF) {
+                markDashboardBackground(c)
+                Prefs.sp(c).edit().putBoolean(PREF_DISPLAY_WAS_ON, false).apply()
+                scheduleDisplayWakeCheck(c, 30_000L)
+            } else if (a == Intent.ACTION_SCREEN_ON || a == Intent.ACTION_USER_PRESENT) {
+                // Android 8+ blocks most implicit broadcasts to manifest receivers,
+                // so this dynamically registered path is the reliable one while the
+                // foreground service is alive.
+                Prefs.sp(c).edit().putBoolean(PREF_DISPLAY_WAS_ON, true).apply()
+                val pending = goAsync()
+                try {
+                    handleDisplayWake(c, "WAKE", fromWakeBroadcast = true)
+                } finally {
+                    pending.finish()
                 }
             }
         }
@@ -1368,8 +2039,17 @@ class TripService : Service() {
         override fun onLocationChanged(loc: Location) = onLocation(loc)
         @Deprecated("Deprecated in Java")
         override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) { }
-        override fun onProviderEnabled(provider: String) { }
-        override fun onProviderDisabled(provider: String) { }
+        override fun onProviderEnabled(provider: String) {
+            if (provider == LocationManager.GPS_PROVIDER) {
+                logEvent(this@TripService, "GPS provider enabled")
+                rearmGps(force = true)
+            }
+        }
+        override fun onProviderDisabled(provider: String) {
+            if (provider == LocationManager.GPS_PROVIDER) {
+                logEvent(this@TripService, "GPS provider disabled")
+            }
+        }
     }
 
     override fun onCreate() {
@@ -1383,6 +2063,7 @@ class TripService : Service() {
         val sp = Prefs.sp(this)
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             if (key == PREF_MINI_DASHBOARD) applyMiniDashboard()
+            if (key == PREF_SPEED_LIMIT_KMH || key == PREF_SPEED_OFFSET_KMH) overspeedArmed = true
         }
         sp.registerOnSharedPreferenceChangeListener(listener)
         prefListener = listener
@@ -1396,11 +2077,16 @@ class TripService : Service() {
             logEvent(this, "TRIP reset (new day)")
             tripKm = 0.0
             tripSeconds = 0.0
+            clearTripPlaces(this)
         } else {
             tripKm = sp.getLong("trip_m", 0L) / 1000.0
             tripSeconds = sp.getLong("trip_sec", 0L).toDouble()
         }
         tripStartedAt = today
+        continuousDriveSec = sp.getFloat(PREF_CONTINUOUS_DRIVE_SEC, 0f).toDouble()
+        nextRestReminderSec = sp.getFloat(
+            PREF_NEXT_REST_REMINDER_SEC, REST_REMINDER_INTERVAL_SEC.toFloat()
+        ).toDouble().coerceAtLeast(continuousDriveSec + 60.0)
         sp.edit()
             .putLong("trip_m", (tripKm * 1000).toLong())
             .putLong("trip_sec", tripSeconds.toLong())
@@ -1410,6 +2096,7 @@ class TripService : Service() {
         DriveState.tripSeconds = tripSeconds.toLong()
         DriveState.tripStartedAt = tripStartedAt
         DriveState.serviceRunning = true
+        checkEveningTheme(this)
 
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
@@ -1460,17 +2147,33 @@ class TripService : Service() {
         scheduleKeepAlive(this)
         startLocationUpdates()
 
+        // Periodic display-wake safety net (survives missed boot/wake broadcasts
+        // and process kills).
+        scheduleDisplayWakeCheck(this, 10_000L)
+
         // Extra safety net for a restart: if the boot broadcast was missed but
         // the unit has just powered on, bring the dashboard to the front once
-        // the system is ready. This never runs during a normal drive.
-        if (Prefs.sp(this).getBoolean("open_on_boot", true) &&
-            poweredOnRecently(this) && !DriveState.dashboardVisible
+        // the system is ready.
+        if (autoWakeAfterRestartEnabled(this) &&
+            Prefs.sp(this).getBoolean("open_on_boot", true) &&
+            poweredOnRecently(this) && !isDashboardInFront(this)
         ) {
             Handler(Looper.getMainLooper()).postDelayed({
-                if (!DriveState.dashboardVisible && !DriveState.welcomeVisible) {
-                    launchDashboard(this, "SERVICE START")
-                }
-            }, 4_000L)
+                launchDashboardAfterWake(this, "SERVICE START")
+            }, 3_000L)
+            scheduleDashboardWakeAlarm(this, 3_500L, 20)
+        }
+
+        // Service start while the display is already awake (boot/wake broadcast
+        // missed while the process was dead). A keep-alive alarm firing on ACC-on
+        // resume often wakes us before any SCREEN_ON receiver exists.
+        if (isDisplayInteractive(this) && !isDashboardInFront(this)) {
+            val sp = Prefs.sp(this)
+            val wasOn = sp.getBoolean(PREF_DISPLAY_WAS_ON, false)
+            val lastWake = sp.getLong(PREF_WAKE_EVENT_AT, 0L)
+            val fresh = !wasOn || System.currentTimeMillis() - lastWake > 75_000L
+            if (fresh) sp.edit().putBoolean(PREF_DISPLAY_WAS_ON, true).apply()
+            handleDisplayWake(this, "SERVICE START WAKE", fromWakeBroadcast = fresh)
         }
     }
 
@@ -1482,17 +2185,88 @@ class TripService : Service() {
         mini.setEnabled(wanted && allowed)
     }
 
-    private fun startLocationUpdates() {
+    private fun startLocationUpdates(initial: Boolean = true, armWatchdog: Boolean = true) {
+        try { lm.removeUpdates(locListener) } catch (_: Exception) { }
+        val gpsOn = try { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) } catch (_: Exception) { false }
+        val netOn = try { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) } catch (_: Exception) { false }
+        logEvent(this, "GPS request (gps=${if (gpsOn) "on" else "off"}, net=${if (netOn) "on" else "off"})")
         try {
-            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 3000L, 5f, locListener)
+            // 2 s / 0 m is still fast on first fix without hammering the GPS HAL.
+            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 2_000L, 0f, locListener)
         } catch (e: SecurityException) {
             logEvent(this, "GPS: permission not granted")
         } catch (e: Exception) {
             logEvent(this, "GPS unavailable: ${e.javaClass.simpleName}")
         }
         try {
-            lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 5000L, 15f, locListener)
+            if (netOn) lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 5_000L, 15f, locListener)
         } catch (_: Exception) { }
+        if (initial) {
+            restoreCachedFix()
+            seedLastKnownLocation()
+        }
+        if (armWatchdog) scheduleGpsFixWatchdog()
+    }
+
+    /** Restores our last clean fix instantly on boot/auto-launch (no banners). */
+    private fun restoreCachedFix() {
+        val cached = DriveState.restoreCachedFix(this) ?: return
+        // Do not fire stale district/town/landmark welcomes for a restored place.
+        lastCityName = DriveState.currentCity?.name
+        lastDistrictName = DriveState.currentDistrict
+        lastStateName = DriveState.currentState
+        lastPlaceName = DriveState.currentPlace?.name
+        townArmed = false
+        lastTownName = null
+        // Still treat satellite acquisition as pending so the watchdog keeps re-arming.
+        lastLiveFixAt = 0L
+        lastFixElapsed = 0L
+        cachedIsGps = cached.provider == LocationManager.GPS_PROVIDER
+        logEvent(this, "GPS cached fix restored (${((System.currentTimeMillis() - cached.time) / 1000L).coerceAtLeast(0L)}s old)")
+    }
+
+    /** Re-registers GPS gently when no live satellite fix has arrived (cold ACC-on). */
+    private fun rearmGps(force: Boolean = false) {
+        if (gentleAutoStartEnabled(this)) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastGpsRearmAt < 12_000L) return
+        if (!force && lastLiveFixAt > 0L && now - lastLiveFixAt < 25_000L) return
+        lastGpsRearmAt = now
+        gpsRearmCount++
+        logEvent(this, "GPS re-arm #$gpsRearmCount")
+        startLocationUpdates(initial = false, armWatchdog = false)
+    }
+
+    private fun scheduleGpsFixWatchdog() {
+        gpsWatchdog?.let { gpsHandler.removeCallbacks(it) }
+        val task = object : Runnable {
+            override fun run() {
+                val noLive = lastLiveFixAt <= 0L
+                val elapsed = SystemClock.elapsedRealtime() - lastLiveFixAt
+                if (noLive || elapsed > 25_000L) {
+                    rearmGps()
+                }
+                gpsHandler.postDelayed(this, if (lastLiveFixAt <= 0L) 12_000L else 20_000L)
+            }
+        }
+        gpsWatchdog = task
+        gpsHandler.postDelayed(task, if (lastLiveFixAt <= 0L) 10_000L else 20_000L)
+    }
+
+    /** Seeds a fresh Android last-known fix so a restored process locks fast. */
+    private fun seedLastKnownLocation() {
+        val now = System.currentTimeMillis()
+        val best = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+            .mapNotNull { p -> try { lm.getLastKnownLocation(p) } catch (_: Exception) { null } }
+            .filter {
+                it.time > 0L && now - it.time < 10 * 60_000L &&
+                    it.latitude.isFinite() && it.longitude.isFinite() &&
+                    it.latitude in -90.0..90.0 && it.longitude in -180.0..180.0
+            }
+            .maxByOrNull { it.time }
+        if (best != null && best.time > DriveState.lastFixAt) {
+            onLocation(best, fromSeed = true)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -1502,6 +2276,9 @@ class TripService : Service() {
         }
         if (intent?.getBooleanExtra("reset_trip", false) == true) {
             DriveState.resetTrip()
+            clearTripPlaces(this)
+            overspeedArmed = true
+            resetContinuousDrive()
             tripKm = DriveState.tripKm
             tripSeconds = DriveState.tripSeconds.toDouble()
             tripStartedAt = DriveState.tripStartedAt
@@ -1517,9 +2294,17 @@ class TripService : Service() {
         return START_STICKY
     }
 
-    private fun onLocation(loc: Location) {
+    private fun onLocation(loc: Location, fromSeed: Boolean = false) {
         val sp = Prefs.sp(this)
         val nowElapsed = SystemClock.elapsedRealtime()
+        val isGps = loc.provider == LocationManager.GPS_PROVIDER
+        val accOk = !loc.hasAccuracy() || loc.accuracy <= 80f
+
+        if (!fromSeed) {
+            lastLiveFixAt = nowElapsed
+            // A coarse network fix must never replace a fresh GPS fix.
+            if (!isGps && lastProviderWasGps && nowElapsed - lastFixElapsed < 4_000L) return
+        }
 
         // Replace trip data at 12:00 AM local time, even if the service never stopped.
         val nowWall = System.currentTimeMillis()
@@ -1529,6 +2314,9 @@ class TripService : Service() {
             tripKm = 0.0
             tripSeconds = 0.0
             tripStartedAt = today
+            clearTripPlaces(this)
+            overspeedArmed = true
+            resetContinuousDrive()
             persistTrip()
         }
 
@@ -1536,16 +2324,89 @@ class TripService : Service() {
         val distance = if (lastFixElapsed > 0) {
             distanceMeters(lastLat, lastLng, loc.latitude, loc.longitude)
         } else 0.0
-        val rawSpeed = when {
-            loc.hasSpeed() -> loc.speed
-            dt > 0 -> (distance / dt).toFloat()
+        val reportedMps = if (loc.hasSpeed()) loc.speed else null
+        val derivedMps = if (dt >= 0.8 && distance >= 2.0) (distance / dt).toFloat() else null
+
+        // Reject impossible single-fix jumps (GPS spikes / teleports) that used to
+        // trigger 300+ km/h overspeed alerts while driving at 20 km/h.
+        val spike = !fromSeed && (
+            (reportedMps != null && reportedMps > MAX_PLAUSIBLE_MPS) ||
+                (derivedMps != null && derivedMps > MAX_PLAUSIBLE_MPS) ||
+                !accOk
+            )
+        if (spike) {
+            if (nowElapsed - lastSpikeLogAt > 5_000L) {
+                lastSpikeLogAt = nowElapsed
+                logEvent(
+                    this,
+                    "GPS spike ignored (rep=${reportedMps?.let { (it * 3.6f).roundToInt() } ?: -1} km/h, " +
+                        "jump=${derivedMps?.let { (it * 3.6f).roundToInt() } ?: -1} km/h, " +
+                        "acc=${loc.accuracy.roundToInt()}m)"
+                )
+            }
+            DriveState.hasFix = true
+            DriveState.lastFixAt = System.currentTimeMillis()
+            return
+        }
+
+        val rawMps = when {
+            fromSeed -> null
+            isGps && reportedMps != null -> reportedMps
+            derivedMps != null -> derivedMps
+            reportedMps != null -> reportedMps
             else -> 0f
         }
-        val movingNow = rawSpeed > 1.2f || distance > 8.0
-        if (lastFixElapsed > 0 && dt in 0.1..60.0 && movingNow) {
+        var candidateKmh = ((rawMps ?: 0f) * 3.6f).coerceIn(0f, MAX_PLAUSIBLE_KMH)
+        // A car cannot gain 50+ km/h between two fixes: clamp sudden jumps.
+        val maxRise = if (dt > 0) (18f + (dt * 30f).toFloat()).coerceAtMost(60f) else 25f
+        if (!fromSeed && lastSpeedAt > 0L && nowElapsed - lastSpeedAt < 12_000L &&
+            candidateKmh > smoothedSpeedKmh + maxRise && smoothedSpeedKmh > 0f
+        ) {
+            if (nowElapsed - lastSpikeLogAt > 5_000L) {
+                lastSpikeLogAt = nowElapsed
+                logEvent(this, "GPS speed spike clamped (${candidateKmh.roundToInt()} km/h)")
+            }
+            candidateKmh = smoothedSpeedKmh + maxRise
+        }
+        // If fixes stop arriving, let the speed fall back to zero instead of freezing.
+        if (!fromSeed && lastSpeedAt > 0L && nowElapsed - lastSpeedAt > 6_000L) {
+            smoothedSpeedKmh = 0f
+        }
+        val smooth = if (candidateKmh >= smoothedSpeedKmh) 0.45f else 0.6f
+        smoothedSpeedKmh += (candidateKmh - smoothedSpeedKmh) * smooth
+        if (smoothedSpeedKmh < 0.5f) smoothedSpeedKmh = 0f
+        if (!fromSeed) lastSpeedAt = nowElapsed
+
+        val movingNow = !fromSeed && smoothedSpeedKmh > 4f
+        if (!fromSeed && lastFixElapsed > 0 && dt in 0.5..60.0 && movingNow &&
+            distance > 0.0 && distance <= MAX_PLAUSIBLE_MPS * dt
+        ) {
             if (tripStartedAt == 0L) tripStartedAt = today
             tripKm += distance / 1000.0
             tripSeconds += dt
+        }
+        // Continuous driving timer (only accumulates while actually moving;
+        // a 5-minute stop resets it so a break clears the reminder).
+        if (!fromSeed) {
+            if (movingNow && dt in 0.5..60.0) {
+                stoppedSinceElapsed = 0L
+                continuousDriveSec += dt
+                if (continuousDriveSec >= nextRestReminderSec) {
+                    nextRestReminderSec = continuousDriveSec + REST_REMINDER_INTERVAL_SEC
+                    val hours = (continuousDriveSec / 3600.0).toFloat()
+                    logEvent(this, "REST REMINDER (${hours.roundToInt()}h continuous driving)")
+                    banner.showRestReminder(hours)
+                }
+            } else if (!movingNow) {
+                if (stoppedSinceElapsed == 0L) {
+                    stoppedSinceElapsed = nowElapsed
+                } else if (nowElapsed - stoppedSinceElapsed > PARKED_RESET_MS) {
+                    continuousDriveSec = 0.0
+                    nextRestReminderSec = REST_REMINDER_INTERVAL_SEC.toDouble()
+                    stoppedSinceElapsed = 0L
+                    logEvent(this, "REST TIMER reset (parked 5 min)")
+                }
+            }
         }
         // Compass heading comes from GPS movement direction. Prefer the location's
         // own bearing when moving; otherwise compute it from the last two fixes.
@@ -1553,11 +2414,29 @@ class TripService : Service() {
         val computedBearing = if (lastFixElapsed > 0 && distance >= 3.0) {
             bearingDegrees(lastLat, lastLng, loc.latitude, loc.longitude).toFloat()
         } else null
-        lastFixElapsed = nowElapsed
-        lastLat = loc.latitude
-        lastLng = loc.longitude
+        if (!fromSeed) {
+            lastFixElapsed = nowElapsed
+            lastLat = loc.latitude
+            lastLng = loc.longitude
+            lastProviderWasGps = isGps
+            // Calibration applies to both the displayed gauge and the overspeed alert.
+            DriveState.speedKmh = (smoothedSpeedKmh + savedSpeedOffsetKmh(this)).coerceAtLeast(0f)
+        }
 
-        DriveState.speedKmh = if (rawSpeed > 0.4f) rawSpeed * 3.6f else 0f
+        // Overspeed: one red full-screen SLOW DOWN alert per speeding episode,
+        // using the limit chosen in Settings. It re-arms 5 km/h below that limit
+        // so one long stretch above it cannot replace every other banner.
+        if (!fromSeed) {
+            val limitKmh = savedSpeedLimitKmh(this)
+            val clearKmh = overspeedClearKmh(limitKmh)
+            if (DriveState.speedKmh >= limitKmh && overspeedArmed && !DriveState.welcomeVisible) {
+                overspeedArmed = false
+                banner.showOverspeed(DriveState.speedKmh, limitKmh)
+            } else if (DriveState.speedKmh <= clearKmh) {
+                overspeedArmed = true
+            }
+        }
+
         DriveState.altitudeM = if (loc.hasAltitude()) loc.altitude else 0.0
         DriveState.lat = loc.latitude
         DriveState.lng = loc.longitude
@@ -1571,11 +2450,19 @@ class TripService : Service() {
             DriveState.bearingDeg = ((gpsBearing % 360f) + 360f) % 360f
         }
         DriveState.hasFix = true
-        DriveState.lastFixAt = System.currentTimeMillis()
+        DriveState.lastFixAt = if (fromSeed) loc.time else System.currentTimeMillis()
         DriveState.tripKm = tripKm
         DriveState.tripSeconds = tripSeconds.toLong()
         DriveState.tripStartedAt = tripStartedAt
         DriveState.moving = movingNow
+
+        if (!fromSeed && nowElapsed - lastCacheAt >= 3_000L &&
+            (isGps || !cachedIsGps)
+        ) {
+            lastCacheAt = nowElapsed
+            cachedIsGps = isGps
+            CachedFix.save(this, loc)
+        }
 
         if (nowElapsed - lastPersist > 30_000) persistTrip()
 
@@ -1593,6 +2480,7 @@ class TripService : Service() {
         if (city != null && city.name != lastCityName) {
             lastCityName = city.name
             saveVisitedCity(this, city)
+            recordTripPlace(this, city.name)
             logEvent(this, "CITY ${city.name} (${city.district}, ${city.state})")
         }
 
@@ -1712,22 +2600,41 @@ class TripService : Service() {
         if (place != null && place.name != lastPlaceName) {
             lastPlaceName = place.name
             logEvent(this, "LOCALITY ${place.name}")
+            recordTripPlace(this, place.name)
         }
 
-        // ---- home detection ----
+        // ---- home / second-home (Shifa) detection ----
         val homeDistance = distanceMeters(loc.latitude, loc.longitude, HOME_LAT, HOME_LNG)
+        val shifaDistance = distanceMeters(loc.latitude, loc.longitude, SHIFA_LAT, SHIFA_LNG)
         DriveState.homeDistanceM = homeDistance
         if (firstFix) {
             homeArmed = homeDistance > HOME_RADIUS_M
-        } else if (homeArmed && homeDistance <= HOME_RADIUS_M) {
-            homeArmed = false
-            logEvent(this, "ARRIVED HOME")
-            banner.showHome()
-        } else if (!homeArmed && homeDistance > HOME_RADIUS_M * 2.5) {
-            homeArmed = true
+            shifaArmed = shifaDistance > SHIFA_RADIUS_M
+        } else {
+            if (homeArmed && homeDistance <= HOME_RADIUS_M) {
+                homeArmed = false
+                logEvent(this, "ARRIVED HOME")
+                banner.showHome()
+            } else if (!homeArmed && homeDistance > HOME_RADIUS_M * 2.5) {
+                homeArmed = true
+            }
+
+            if (shifaArmed && shifaDistance <= SHIFA_RADIUS_M) {
+                shifaArmed = false
+                logEvent(this, "ARRIVED SHIFA")
+                banner.showShifa()
+            } else if (!shifaArmed && shifaDistance > SHIFA_RADIUS_M * 2.5) {
+                shifaArmed = true
+            }
         }
 
         firstFix = false
+    }
+
+    private fun resetContinuousDrive() {
+        continuousDriveSec = 0.0
+        nextRestReminderSec = REST_REMINDER_INTERVAL_SEC.toDouble()
+        stoppedSinceElapsed = 0L
     }
 
     private fun persistTrip() {
@@ -1736,6 +2643,8 @@ class TripService : Service() {
             .putLong("trip_m", (tripKm * 1000).toLong())
             .putLong("trip_sec", tripSeconds.toLong())
             .putLong("trip_started_at", tripStartedAt)
+            .putFloat(PREF_CONTINUOUS_DRIVE_SEC, continuousDriveSec.toFloat())
+            .putFloat(PREF_NEXT_REST_REMINDER_SEC, nextRestReminderSec.toFloat())
             .apply()
     }
 
@@ -1751,6 +2660,8 @@ class TripService : Service() {
             try { unregisterReceiver(powerReceiver) } catch (_: Exception) { }
             receiverRegistered = false
         }
+        gpsWatchdog?.let { gpsHandler.removeCallbacks(it) }
+        gpsWatchdog = null
         if (::lm.isInitialized) lm.removeUpdates(locListener)
         super.onDestroy()
     }
@@ -1774,6 +2685,7 @@ class WelcomeActivity : Activity() {
         logEvent(this, "VIDEO watchdog: playback did not start")
         if (!playFallback()) finishVideo()
     }
+
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -1857,8 +2769,8 @@ class WelcomeActivity : Activity() {
         finish()
         // The dashboard may not have opened behind the video (for example when
         // background app starts are restricted), so make sure it is next.
-        if (!DriveState.dashboardVisible) {
-            launchDashboard(this, "VIDEO done")
+        if (!isDashboardInFront(this)) {
+            launchDashboardAfterWake(this, "VIDEO done")
         }
     }
 

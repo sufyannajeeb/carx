@@ -1,5 +1,6 @@
 package com.example.carxx
 
+import android.content.Context
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.pow
@@ -21,6 +22,13 @@ const val HOME_LNG = 76.562629
 
 /** Arrival is detected anywhere inside this radius around the home point. */
 const val HOME_RADIUS_M = 10f
+
+// Shifa is also treated as home — gets the same arrival banner as the main home.
+const val SHIFA_LAT = 9.439149
+const val SHIFA_LNG = 76.541496
+
+/** Shifa banner fires within 20 m; it re-arms after moving beyond 50 m. */
+const val SHIFA_RADIUS_M = 20f
 
 /**
  * Entering this radius around a town centre counts as arriving in the town itself,
@@ -260,10 +268,46 @@ fun saveVisitedCity(c: android.content.Context, city: City) {
 
 data class VisitedCity(val name: String, val district: String, val whenText: String)
 
-fun readVisitedCities(c: android.content.Context): List<VisitedCity> {
+fun readVisitedCities(c: Context): List<VisitedCity> {
     val raw = Prefs.sp(c).getString("visited", "") ?: ""
     return raw.split("\n").filter { it.isNotBlank() }.mapNotNull { line ->
         val parts = line.split("|")
         if (parts.size >= 3) VisitedCity(parts[0], parts[1], parts[2]) else null
     }
+}
+
+// ---------- Today's route (used by the home-arrival animation) ----------
+private const val TRIP_ROUTE_KEY = "trip_route"
+private const val TRIP_ROUTE_MAX = 24
+
+/** Records a visited city in chronological order, without repeating the last one. */
+fun recordTripPlace(c: Context, name: String) {
+    val clean = name.trim()
+    if (clean.isEmpty()) return
+    val sp = Prefs.sp(c)
+    val lines = (sp.getString(TRIP_ROUTE_KEY, "") ?: "")
+        .split("\n")
+        .filter { it.isNotBlank() }
+    if (lines.lastOrNull()?.substringAfter('|', "")?.equals(clean, ignoreCase = true) == true) return
+    val stamp = System.currentTimeMillis()
+    val out = (lines + "$stamp|$clean").takeLast(TRIP_ROUTE_MAX).joinToString("\n")
+    sp.edit().putString(TRIP_ROUTE_KEY, out).apply()
+}
+
+/** Today's visited places, oldest first. Anything saved before 12:00 AM is ignored. */
+fun readTripPlaces(c: Context): List<String> {
+    val cutoff = startOfLocalDay(System.currentTimeMillis())
+    return (Prefs.sp(c).getString(TRIP_ROUTE_KEY, "") ?: "")
+        .split("\n")
+        .filter { it.isNotBlank() }
+        .mapNotNull { line ->
+            val parts = line.split("|", limit = 2)
+            val at = parts[0].toLongOrNull() ?: return@mapNotNull null
+            val name = parts.getOrNull(1)?.trim().orEmpty()
+            if (at >= cutoff && name.isNotEmpty()) name else null
+        }
+}
+
+fun clearTripPlaces(c: Context) {
+    Prefs.sp(c).edit().remove(TRIP_ROUTE_KEY).apply()
 }
